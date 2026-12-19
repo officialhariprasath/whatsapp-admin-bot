@@ -3,33 +3,46 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="theme-color" content="#0f172a">
-  <title>KL Bot Dashboard</title>
+  <meta name="theme-color" content="#EEF2F8">
+  <title>Dashboard · BillMaster.AI</title>
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="icon" href="/icon-192.png" type="image/png">
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon-192.png">
-  <link rel="stylesheet" href="style.css">
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
 </head>
 <body>
+  <div id="appSplash" class="app-splash" aria-live="polite" aria-busy="true">
+    <div class="app-splash-inner">
+      <div class="app-splash-logo">
+        <img src="/logo.svg" alt="" width="64" height="64">
+        <span class="app-splash-ring" aria-hidden="true"></span>
+      </div>
+      <p class="app-splash-brand">BillMaster.AI</p>
+      <p class="app-splash-sub">Preparing your workspace…</p>
+    </div>
+  </div>
   <div class="sidebar-overlay" onclick="closeSidebar()"></div>
   <div class="app" id="appRoot">
     <!-- Sidebar -->
     <aside class="sidebar" id="sidebar">
       <div class="brand">
-        <i class="fa-brands fa-whatsapp"></i>
-        <span>KL Bot</span>
+        <img class="brand-logo" src="/logo.svg" alt="" width="40" height="40">
+        <span>BillMaster.AI</span>
       </div>
       <nav>
-        <a href="#" id="navDashboard" class="active" onclick="switchTab('dashboard', this); closeSidebar();"><i class="fa-solid fa-gauge"></i> Dashboard</a>
-        <a href="#" class="js-agent-only" onclick="switchTab('mygroups', this); closeSidebar();"><i class="fa-solid fa-circle-check"></i> My Groups</a>
-        <a href="#" class="js-admin-only" onclick="switchTab('groups', this); closeSidebar();"><i class="fa-solid fa-users"></i> Groups</a>
-        <a href="#" onclick="switchTab('sessions', this); closeSidebar();"><i class="fa-solid fa-clock-rotate-left"></i> All Sessions</a>
-        <a href="#" onclick="switchTab('settings', this); closeSidebar();"><i class="fa-solid fa-gear"></i> Settings</a>
+        <a href="#" id="navDashboard" data-tab="dashboard" class="active" onclick="switchTab('dashboard', this); closeSidebar();"><i class="fa-solid fa-gauge"></i> Dashboard</a>
+        <a href="#" class="js-agent-only" data-tab="mygroups" onclick="switchTab('mygroups', this); closeSidebar();"><i class="fa-solid fa-circle-check"></i> My Groups</a>
+        <a href="#" class="js-admin-only" data-tab="groups" onclick="switchTab('groups', this); closeSidebar();"><i class="fa-solid fa-users"></i> Groups</a>
+        <a href="#" class="js-admin-only" data-tab="agents" onclick="switchTab('agents', this); closeSidebar();"><i class="fa-solid fa-user-shield"></i> Agents</a>
+        <a href="#" class="js-admin-only" data-tab="managers" onclick="switchTab('managers', this); closeSidebar();"><i class="fa-solid fa-user-tie"></i> Managers</a>
+        <a href="#" data-tab="sessions" onclick="switchTab('sessions', this); closeSidebar();"><i class="fa-solid fa-clock-rotate-left"></i> All Sessions</a>
+        <a href="#" data-tab="settings" onclick="switchTab('settings', this); closeSidebar();"><i class="fa-solid fa-gear"></i> Settings</a>
       </nav>
       <div class="sidebar-footer">
-        <button class="btn btn-danger btn-sm" style="width:100%;margin:0;" onclick="logout()"><i class="fa-solid fa-right-from-bracket"></i> Logout</button>
-        <small style="display:block;margin-top:8px;">v2.0.0</small>
+        <button class="btn btn-danger btn-sm" onclick="logout()"><i class="fa-solid fa-right-from-bracket"></i> Logout</button>
+        <small>v2.0.0</small>
       </div>
     </aside>
 
@@ -41,11 +54,17 @@
           <button type="button" class="mobile-menu-btn" onclick="toggleSidebar()" aria-label="Open menu">
             <i class="fa-solid fa-bars"></i>
           </button>
-          <h2 id="pageTitle">Dashboard</h2>
+          <div>
+            <h2 id="pageTitle">Dashboard</h2>
+            <span class="page-greeting" id="pageGreeting">Operations overview</span>
+          </div>
         </div>
         <div class="topbar-actions">
+          <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle theme" title="Theme">
+            <i class="fa-solid fa-moon"></i>
+          </button>
           <button type="button" class="btn btn-secondary btn-sm" onclick="refreshApp()" title="Reload app">
-            <i class="fa-solid fa-arrows-rotate"></i> Refresh
+            <i class="fa-solid fa-arrows-rotate"></i> <span class="btn-label">Refresh</span>
           </button>
           <span class="live-indicator"><span class="dot"></span> Live</span>
         </div>
@@ -83,7 +102,6 @@
       <div id="mainTabsBundle">
       <!-- Dashboard Tab -->
       <section id="tab-dashboard" class="tab active">
-        <!-- Stats Cards -->
         <div class="stats-grid">
           <div class="stat-card">
             <div class="stat-icon bg-blue"><i class="fa-solid fa-users"></i></div>
@@ -115,33 +133,46 @@
           </div>
         </div>
 
-        <!-- Groups table: visible to admin + agent (scoped by API) -->
-        <div class="card">
-          <div class="card-header">
-            <h3><i class="fa-solid fa-list"></i> <span id="dashboardGroupsTitle">Group status overview</span></h3>
-            <div class="search-box">
-              <i class="fa-solid fa-search"></i>
-              <input type="text" id="searchInput" placeholder="Search groups..." oninput="filterGroups()">
+        <div class="analytics-grid">
+          <div class="card analytics-card">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-chart-pie"></i> Today’s session mix</h3>
+            </div>
+            <div class="card-body chart-wrap">
+              <canvas id="chartStatusMix" aria-label="Session status mix chart"></canvas>
             </div>
           </div>
-          <p class="dashboard-groups-hint">Tap a group code or the clock button to open the time-slot page (same style as the rest of the app).</p>
-          <div class="table-responsive">
-            <table class="data-table">
-              <thead>
-                <tr>
-                  <th>Group Code</th>
-                  <th>Time Slots</th>
-                  <th>Status</th>
-                  <th>Slot</th>
-                  <th>Messages</th>
-                  <th>Owner</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody id="dashboardTable">
-                <tr><td colspan="7" class="empty">Loading...</td></tr>
-              </tbody>
-            </table>
+          <div class="card analytics-card">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-chart-column"></i> Messages by group</h3>
+            </div>
+            <div class="card-body chart-wrap">
+              <canvas id="chartByGroup" aria-label="Messages by group chart"></canvas>
+            </div>
+          </div>
+          <div class="card analytics-card">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-chart-line"></i> Last 7 days</h3>
+            </div>
+            <div class="card-body chart-wrap">
+              <canvas id="chartSeries" aria-label="Seven day trend chart"></canvas>
+            </div>
+          </div>
+          <div class="card analytics-card analytics-card--cta js-admin-only">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-bolt"></i> Quick actions</h3>
+            </div>
+            <div class="card-body quick-actions">
+              <button type="button" class="btn btn-primary" onclick="goToTab('groups')">
+                <i class="fa-solid fa-layer-group"></i> Manage groups
+              </button>
+              <button type="button" class="btn btn-secondary" onclick="goToTab('sessions')">
+                <i class="fa-solid fa-clock-rotate-left"></i> Session history
+              </button>
+              <button type="button" class="btn btn-secondary" onclick="goToTab('managers')">
+                <i class="fa-solid fa-user-tie"></i> Managers
+              </button>
+            </div>
           </div>
         </div>
       </section>
@@ -152,8 +183,8 @@
           <div class="card-header">
             <h3><i class="fa-solid fa-circle-check"></i> Your approved groups</h3>
           </div>
-          <p style="padding:0 24px 12px;color:var(--text-muted);font-size:0.9rem;">
-            These are the groups an admin has assigned to you. Use <strong>Dashboard</strong> for today’s live status.
+          <p class="card-lede">
+            These are the groups an admin has assigned to you. Open a group for slots, or use Dashboard for today’s analytics.
           </p>
           <div class="table-responsive">
             <table class="data-table">
@@ -174,55 +205,19 @@
 
       <!-- Groups Tab -->
       <section id="tab-groups" class="tab js-admin-only">
-        <div class="card">
-          <div class="card-header">
-            <h3><i class="fa-solid fa-plus-circle"></i> Add New Group</h3>
+        <div class="page-toolbar">
+          <div class="search-box">
+            <i class="fa-solid fa-search"></i>
+            <input type="text" id="searchInput" placeholder="Search groups..." oninput="filterGroups()">
           </div>
-          <div class="form-row">
-            <div class="form-group">
-              <label>Group Code</label>
-              <input type="text" id="groupCode" placeholder="e.g. BA1406" maxlength="20">
-            </div>
-            <div class="form-group">
-              <label>Time Slots</label>
-              <div class="checkbox-group">
-                <label class="checkbox-label"><input type="checkbox" value="1PM"> 1PM</label>
-                <label class="checkbox-label"><input type="checkbox" value="3PM"> 3PM</label>
-                <label class="checkbox-label"><input type="checkbox" value="6PM"> 6PM</label>
-                <label class="checkbox-label"><input type="checkbox" value="8PM"> 8PM</label>
-              </div>
-            </div>
-            <div class="form-group" style="grid-column: 1 / -1;">
-              <label>Assign agents (optional)</label>
-              <div id="addGroupAgentCheckboxes" class="checkbox-group" style="flex-wrap:wrap;"></div>
-            </div>
-            <div class="form-group form-actions">
-              <button class="btn btn-primary" onclick="addGroup()"><i class="fa-solid fa-plus"></i> Add Group</button>
-            </div>
-          </div>
+          <button type="button" class="btn btn-primary" onclick="openAddGroupModal()">
+            <i class="fa-solid fa-plus"></i> Add group
+          </button>
         </div>
-
-        <div class="card">
-          <div class="card-header">
-            <h3><i class="fa-solid fa-users"></i> All Groups</h3>
-          </div>
-          <div class="table-responsive">
-            <table class="data-table">
-              <thead>
-                <tr>
-            <th>Code</th>
-                  <th>Time Slots</th>
-                  <th>Agents</th>
-                  <th>Created</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody id="groupsTable">
-                <tr><td colspan="5" class="empty">Loading...</td></tr>
-              </tbody>
-            </table>
-          </div>
+        <div id="groupsCards" class="entity-card-grid">
+          <p class="empty">Loading groups…</p>
         </div>
+        <table class="sr-only" aria-hidden="true"><tbody id="groupsTable"></tbody></table>
       </section>
 
       <!-- All Sessions Tab -->
@@ -230,7 +225,7 @@
         <div class="card">
           <div class="card-header">
             <h3><i class="fa-solid fa-clock-rotate-left"></i> Session History</h3>
-            <div style="display:flex;gap:10px;align-items:center;">
+            <div class="toolbar-inline">
               <div class="search-box">
                 <input type="date" id="sessionDate" onchange="loadAllSessions()">
               </div>
@@ -259,119 +254,309 @@
         </div>
       </section>
 
-      <!-- Settings Tab -->
-      <section id="tab-settings" class="tab">
-        <div class="card js-admin-only">
+      <!-- Agents Tab (admin) -->
+      <section id="tab-agents" class="tab js-admin-only">
+        <div class="page-toolbar">
+          <p class="page-toolbar-hint">Tap an agent card to view assigned groups and today’s stats.</p>
+          <button type="button" class="btn btn-primary" onclick="openCreateAgentModal()">
+            <i class="fa-solid fa-plus"></i> Create agent
+          </button>
+        </div>
+        <div id="agentsCards" class="entity-card-grid">
+          <p class="empty">Loading agents…</p>
+        </div>
+        <table class="sr-only" aria-hidden="true"><tbody id="agentsAdminTable"></tbody></table>
+
+        <div class="card" id="agentDetailCard" hidden>
           <div class="card-header">
-            <h3><i class="fa-solid fa-user-shield"></i> Agents</h3>
+            <h3 id="agentDetailTitle">Agent details</h3>
+            <input type="date" id="agentDetailDate" onchange="reloadSelectedAgentDetail()">
           </div>
-          <div class="agents-settings-wrap">
-            <p class="agents-settings-help">
-              Create agents (phone + password). Assign them to groups from the Groups tab or when editing a group.
-            </p>
-            <div class="form-row agent-create-row">
-              <div class="form-group">
-                <label>Phone (digits)</label>
-                <input type="tel" id="newAgentPhone" placeholder="919876543210">
-              </div>
-              <div class="form-group">
-                <label>Password</label>
-                <input type="password" id="newAgentPassword" placeholder="Min 4 characters">
-              </div>
-              <div class="form-group agent-create-action">
-                <button type="button" class="btn btn-primary" onclick="createAgent()"><i class="fa-solid fa-plus"></i> Add agent</button>
-              </div>
-            </div>
-            <div class="table-responsive agents-table-wrap">
-              <table class="data-table agents-admin-table">
+          <div class="agents-settings-wrap no-top-pad">
+            <div class="agent-detail-meta" id="agentDetailMeta"></div>
+            <div class="stats-grid" id="agentDetailSummary"></div>
+            <h4 class="agent-detail-subtitle">Assigned groups</h4>
+            <div class="table-responsive">
+              <table class="data-table">
                 <thead>
-                  <tr><th>ID</th><th>Phone</th><th>Created</th><th>Actions</th></tr>
+                  <tr>
+                    <th>Group</th>
+                    <th>Time slots</th>
+                    <th>Sessions</th>
+                    <th>Active</th>
+                    <th>Excel ready</th>
+                    <th>Messages</th>
+                  </tr>
                 </thead>
-                <tbody id="agentsAdminTable">
-                  <tr><td colspan="4" class="empty">Loading...</td></tr>
+                <tbody id="agentDetailGroups">
+                  <tr><td colspan="6" class="empty">Select an agent</td></tr>
                 </tbody>
               </table>
             </div>
           </div>
         </div>
+      </section>
 
-        <div class="card js-admin-only">
+      <!-- Managers Tab (admin) -->
+      <section id="tab-managers" class="tab js-admin-only">
+        <div class="page-toolbar">
+          <p class="page-toolbar-hint">Tap a manager card to view assigned groups and today’s stats.</p>
+          <button type="button" class="btn btn-primary" onclick="openCreateManagerModal()">
+            <i class="fa-solid fa-plus"></i> Create manager
+          </button>
+        </div>
+        <div id="managersCards" class="entity-card-grid">
+          <p class="empty">Loading managers…</p>
+        </div>
+        <div class="card" id="managerDetailCard" hidden>
           <div class="card-header">
-            <h3><i class="fa-solid fa-shield-halved"></i> Change Admin Password</h3>
+            <h3 id="managerDetailTitle">Manager details</h3>
+            <input type="date" id="managerDetailDate" onchange="reloadSelectedManagerDetail()">
           </div>
-          <div class="form-row password-form-row">
-            <div class="form-group">
-              <label>Current Password</label>
-              <input type="password" id="currentPassword" placeholder="Current password">
-            </div>
-            <div class="form-group">
-              <label>New Password</label>
-              <input type="password" id="newPassword" placeholder="New password">
-            </div>
-            <div class="form-group">
-              <label>Confirm New Password</label>
-              <input type="password" id="confirmPassword" placeholder="Confirm new password">
-            </div>
-            <div class="form-group form-actions">
-              <button class="btn btn-primary" onclick="changePassword()"><i class="fa-solid fa-key"></i> Update</button>
+          <div class="agents-settings-wrap no-top-pad">
+            <div class="agent-detail-meta" id="managerDetailMeta"></div>
+            <div class="stats-grid" id="managerDetailSummary"></div>
+            <h4 class="agent-detail-subtitle">Assigned groups</h4>
+            <div class="table-responsive">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Group</th>
+                    <th>Time slots</th>
+                    <th>Sessions</th>
+                    <th>Active</th>
+                    <th>Excel ready</th>
+                    <th>Messages</th>
+                  </tr>
+                </thead>
+                <tbody id="managerDetailGroups">
+                  <tr><td colspan="6" class="empty">Select a manager</td></tr>
+                </tbody>
+              </table>
             </div>
           </div>
         </div>
+      </section>
 
-        <div class="card js-agent-only">
-          <div class="card-header">
-            <h3><i class="fa-solid fa-key"></i> Change agent password</h3>
-          </div>
-          <div class="form-row password-form-row">
-            <div class="form-group">
-              <label>Current password</label>
-              <input type="password" id="agentCurrentPassword" placeholder="Current">
-            </div>
-            <div class="form-group">
-              <label>New password</label>
-              <input type="password" id="agentNewPassword" placeholder="New">
-            </div>
-            <div class="form-group">
-              <label>Confirm</label>
-              <input type="password" id="agentConfirmPassword" placeholder="Confirm">
-            </div>
-            <div class="form-group form-actions">
-              <button type="button" class="btn btn-primary" onclick="changeAgentPassword()"><i class="fa-solid fa-key"></i> Update</button>
-            </div>
-          </div>
-        </div>
+      <!-- Settings Tab -->
+      <section id="tab-settings" class="tab">
+        <nav class="settings-subnav" aria-label="Settings sections">
+          <button type="button" class="settings-subnav-btn active" data-settings-panel="account" onclick="switchSettingsPanel('account', this)">Account</button>
+          <button type="button" class="settings-subnav-btn js-admin-only" data-settings-panel="roles" onclick="switchSettingsPanel('roles', this)">Roles &amp; permissions</button>
+          <button type="button" class="settings-subnav-btn js-admin-only" data-settings-panel="plan" onclick="switchSettingsPanel('plan', this)">Plan &amp; usage</button>
+          <button type="button" class="settings-subnav-btn" data-settings-panel="app" onclick="switchSettingsPanel('app', this)">App</button>
+          <button type="button" class="settings-subnav-btn js-admin-only" data-settings-panel="danger" onclick="switchSettingsPanel('danger', this)">Danger zone</button>
+        </nav>
 
-        <div class="card">
-          <div class="card-header">
-            <h3><i class="fa-solid fa-mobile-screen-button"></i> Install App</h3>
-          </div>
-          <div style="padding:20px 24px;">
-            <p style="color:var(--text-muted);margin-bottom:16px;">
-              Install this dashboard on your phone or desktop for quick access.
+        <div class="settings-panel active" id="settings-panel-account">
+          <div class="card js-admin-only js-not-impersonating">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-id-card"></i> Admin login details</h3>
+            </div>
+            <p class="agents-settings-help">
+              Admin can sign in with this username. Add a phone number if you also want phone login.
             </p>
-            <button id="installAppBtn" type="button" class="btn btn-success" onclick="installApp()">
-              <i class="fa-solid fa-download"></i> Install App
-            </button>
-            <small id="installHint" style="display:block;margin-top:10px;color:var(--text-muted);">
-              On iPhone/iPad, Safari usually does not show an install prompt—use <strong>Share → Add to Home Screen</strong>. On Chrome/Edge desktop, use the menu <strong>Install app</strong> when available.
-            </small>
+            <div class="form-row password-form-row">
+              <div class="form-group">
+                <label>Admin username</label>
+                <input type="text" id="adminUsernameSetting" placeholder="admin">
+              </div>
+              <div class="form-group">
+                <label>Admin phone (optional)</label>
+                <input type="tel" id="adminPhoneSetting" placeholder="10-digit phone">
+              </div>
+              <div class="form-group form-actions">
+                <button class="btn btn-primary" onclick="saveAdminIdentity()"><i class="fa-solid fa-floppy-disk"></i> Save login details</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card js-admin-only js-not-impersonating">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-shield-halved"></i> Change Admin Password</h3>
+            </div>
+            <div class="form-row password-form-row">
+              <div class="form-group">
+                <label>Current Password</label>
+                <input type="password" id="currentPassword" placeholder="Current password">
+              </div>
+              <div class="form-group">
+                <label>New Password</label>
+                <input type="password" id="newPassword" placeholder="New password">
+              </div>
+              <div class="form-group">
+                <label>Confirm New Password</label>
+                <input type="password" id="confirmPassword" placeholder="Confirm new password">
+              </div>
+              <div class="form-group form-actions">
+                <button class="btn btn-primary" onclick="changePassword()"><i class="fa-solid fa-key"></i> Update</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="card js-agent-only">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-key"></i> Change agent password</h3>
+            </div>
+            <div class="form-row password-form-row">
+              <div class="form-group">
+                <label>Current password</label>
+                <input type="password" id="agentCurrentPassword" placeholder="Current">
+              </div>
+              <div class="form-group">
+                <label>New password</label>
+                <input type="password" id="agentNewPassword" placeholder="New">
+              </div>
+              <div class="form-group">
+                <label>Confirm</label>
+                <input type="password" id="agentConfirmPassword" placeholder="Confirm">
+              </div>
+              <div class="form-group form-actions">
+                <button type="button" class="btn btn-primary" onclick="changeAgentPassword()"><i class="fa-solid fa-key"></i> Update</button>
+              </div>
+            </div>
           </div>
         </div>
 
-        <div class="card js-admin-only">
-          <div class="card-header">
-            <h3><i class="fa-solid fa-triangle-exclamation" style="color:var(--danger)"></i> Factory Reset</h3>
+        <div class="settings-panel" id="settings-panel-roles">
+          <div class="card js-admin-only">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-shield-halved"></i> Roles &amp; permissions</h3>
+            </div>
+            <div class="card-body">
+              <div class="table-responsive">
+                <table class="data-table permissions-matrix" id="permissionsMatrix">
+                  <thead>
+                    <tr><th>Capability</th><th>Admin</th><th>Manager</th><th>Agent</th></tr>
+                  </thead>
+                  <tbody>
+                    <tr><td colspan="4" class="empty">Loading…</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <label class="checkbox-label settings-toggle">
+                <input type="checkbox" id="managersCanEditGroupsToggle" onchange="saveManagersCanEditGroups()">
+                Managers can edit assigned groups (times and agents)
+              </label>
+              <p class="agents-settings-help">Create/delete groups and manager assignment stay admin-only.</p>
+            </div>
           </div>
-          <div style="padding:20px 24px;">
-            <p style="color:var(--text-muted);margin-bottom:16px;">
-              This will permanently delete all groups, sessions, messages, and exported Excel files. This action cannot be undone.
-            </p>
-            <button class="btn btn-danger" onclick="showResetModal()"><i class="fa-solid fa-trash"></i> Factory Reset</button>
+        </div>
+
+        <div class="settings-panel" id="settings-panel-plan">
+          <div class="card js-admin-only">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-tags"></i> Plan &amp; usage</h3>
+              <a class="btn btn-secondary btn-sm" href="/pricing" target="_blank" rel="noopener">
+                <i class="fa-solid fa-arrow-up-right-from-square"></i> View plans &amp; pricing
+              </a>
+            </div>
+            <div class="card-body" id="planUsageBody">
+              <p class="empty">Loading…</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-panel" id="settings-panel-app">
+          <div class="card">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-mobile-screen-button"></i> Install App</h3>
+            </div>
+            <div class="card-body">
+              <p>
+                Install this dashboard on your phone or desktop for quick access.
+              </p>
+              <button id="installAppBtn" type="button" class="btn btn-success" onclick="installApp()">
+                <i class="fa-solid fa-download"></i> Install App
+              </button>
+              <small id="installHint">
+                On iPhone/iPad, Safari usually does not show an install prompt—use <strong>Share → Add to Home Screen</strong>. On Chrome/Edge desktop, use the menu <strong>Install app</strong> when available.
+              </small>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-panel" id="settings-panel-danger">
+          <div class="card js-admin-only">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-triangle-exclamation icon-danger"></i> Factory Reset</h3>
+            </div>
+            <div class="card-body">
+              <p>
+                This will permanently delete all of this organization’s groups, agents, managers, sessions, messages, exported Excel files and bills. This action cannot be undone.
+              </p>
+              <button class="btn btn-danger" onclick="showResetModal()"><i class="fa-solid fa-trash"></i> Factory Reset</button>
+            </div>
           </div>
         </div>
       </section>
       </div>
     </main>
+  </div>
+
+  <!-- Add Group Modal -->
+  <div class="modal" id="addGroupModal" onclick="if(event.target===this)closeAddGroupModal()">
+    <div class="modal-content" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <h3>Add new group</h3>
+        <button type="button" class="close-btn" onclick="closeAddGroupModal()" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label for="groupCode">Group code</label>
+          <input type="text" id="groupCode" placeholder="e.g. BA1406" maxlength="20">
+        </div>
+        <div class="form-group">
+          <label>Time slots</label>
+          <div id="addGroupTimeCheckboxes" class="checkbox-group">
+            <label class="checkbox-label"><input type="checkbox" value="1PM"> 1PM</label>
+            <label class="checkbox-label"><input type="checkbox" value="3PM"> 3PM</label>
+            <label class="checkbox-label"><input type="checkbox" value="6PM"> 6PM</label>
+            <label class="checkbox-label"><input type="checkbox" value="8PM"> 8PM</label>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Assign agents (optional)</label>
+          <div id="addGroupAgentCheckboxes" class="checkbox-group wrap"></div>
+        </div>
+        <div class="form-group">
+          <label>Assign managers (optional)</label>
+          <div id="addGroupManagerCheckboxes" class="checkbox-group wrap"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" onclick="closeAddGroupModal()">Cancel</button>
+        <button type="button" class="btn btn-primary" onclick="addGroup()"><i class="fa-solid fa-plus"></i> Add group</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create Agent Modal -->
+  <div class="modal" id="createAgentModal" onclick="if(event.target===this)closeCreateAgentModal()">
+    <div class="modal-content" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <h3>Create agent</h3>
+        <button type="button" class="close-btn" onclick="closeCreateAgentModal()" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label for="newAgentUsername">Username</label>
+          <input type="text" id="newAgentUsername" placeholder="agent01">
+        </div>
+        <div class="form-group">
+          <label for="newAgentPhone">Phone (digits)</label>
+          <input type="tel" id="newAgentPhone" placeholder="919876543210">
+        </div>
+        <div class="form-group">
+          <label for="newAgentPassword">Password</label>
+          <input type="password" id="newAgentPassword" placeholder="Min 4 characters">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" onclick="closeCreateAgentModal()">Cancel</button>
+        <button type="button" class="btn btn-primary" onclick="createAgent()"><i class="fa-solid fa-plus"></i> Create</button>
+      </div>
+    </div>
   </div>
 
   <!-- Edit Group Modal -->
@@ -398,12 +583,44 @@
         </div>
         <div class="form-group">
           <label>Assign agents (optional)</label>
-          <div id="editGroupAgentCheckboxes" class="checkbox-group" style="flex-wrap:wrap;"></div>
+          <div id="editGroupAgentCheckboxes" class="checkbox-group wrap"></div>
+        </div>
+        <div class="form-group">
+          <label>Assign managers (optional)</label>
+          <div id="editGroupManagerCheckboxes" class="checkbox-group wrap"></div>
         </div>
       </div>
       <div class="modal-footer">
         <button class="btn btn-secondary" onclick="closeModal()">Cancel</button>
         <button class="btn btn-primary" onclick="saveEditGroup()">Save Changes</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create Manager Modal -->
+  <div class="modal" id="createManagerModal" onclick="if(event.target===this)closeCreateManagerModal()">
+    <div class="modal-content" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <h3>Create manager</h3>
+        <button type="button" class="close-btn" onclick="closeCreateManagerModal()" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label for="newManagerUsername">Username</label>
+          <input type="text" id="newManagerUsername" placeholder="manager01">
+        </div>
+        <div class="form-group">
+          <label for="newManagerPhone">Phone (digits)</label>
+          <input type="tel" id="newManagerPhone" placeholder="919876543210">
+        </div>
+        <div class="form-group">
+          <label for="newManagerPassword">Password</label>
+          <input type="password" id="newManagerPassword" placeholder="Min 4 characters">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" onclick="closeCreateManagerModal()">Cancel</button>
+        <button type="button" class="btn btn-primary" onclick="createManager()"><i class="fa-solid fa-plus"></i> Create</button>
       </div>
     </div>
   </div>
@@ -426,7 +643,9 @@
   <div id="toast" class="toast"></div>
 
   <script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
-  <script src="app.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <script src="/app.js"></script>
   <script src="/pwa-register.js"></script>
 </body>
 </html>
+

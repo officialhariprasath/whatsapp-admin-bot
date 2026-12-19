@@ -1,13 +1,19 @@
 {
-  "name": "KL Bot Dashboard",
-  "short_name": "KL Bot",
-  "description": "KL Bot dashboard for WhatsApp session tracking and Excel exports.",
+  "name": "BillMaster.AI",
+  "short_name": "BillMaster",
+  "description": "BillMaster.AI — WhatsApp session tracking, group bills, and Excel exports.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",
-  "background_color": "#0f172a",
-  "theme_color": "#0f172a",
+  "background_color": "#EEF2F8",
+  "theme_color": "#2F5BFF",
   "icons": [
+    {
+      "src": "/logo.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    },
     {
       "src": "/icon-192.png",
       "sizes": "192x192",
@@ -18,12 +24,6 @@
       "src": "/icon-512.png",
       "sizes": "512x512",
       "type": "image/png",
-      "purpose": "any maskable"
-    },
-    {
-      "src": "/icon.svg",
-      "sizes": "any",
-      "type": "image/svg+xml",
       "purpose": "any maskable"
     }
   ]

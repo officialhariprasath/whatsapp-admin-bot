@@ -3,126 +3,82 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta name="theme-color" content="#0f172a">
-  <title>Login - KL Bot</title>
+  <meta name="theme-color" content="#EEF2F8">
+  <title>Sign in · BillMaster.AI</title>
   <link rel="manifest" href="/manifest.webmanifest">
-  <link rel="icon" href="/icon-192.png" type="image/png">
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="/icon-192.png">
-  <link rel="stylesheet" href="style.css">
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
-  <style>
-    .login-page {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      min-height: 100vh;
-      background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%);
-      padding: 16px;
-    }
-    .login-card {
-      background: var(--card);
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      padding: 32px;
-      width: 100%;
-      max-width: 420px;
-      box-shadow: 0 20px 25px -5px rgba(0,0,0,0.5);
-    }
-    .login-card .brand {
-      justify-content: center;
-      border: none;
-      padding: 0;
-      margin-bottom: 20px;
-      font-size: 1.35rem;
-    }
-    .login-tabs {
-      display: flex;
-      gap: 8px;
-      margin-bottom: 20px;
-    }
-    .login-tabs button {
-      flex: 1;
-      padding: 10px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--bg);
-      color: var(--text-muted);
-      cursor: pointer;
-      font-weight: 600;
-    }
-    .login-tabs button.active {
-      background: rgba(59,130,246,0.2);
-      color: var(--primary);
-      border-color: var(--primary);
-    }
-    .login-panel { display: none; }
-    .login-panel.active { display: block; }
-    .login-card h2 {
-      margin-bottom: 16px;
-      font-size: 1.05rem;
-      color: var(--text-muted);
-      text-align: center;
-    }
-    .login-card .form-group {
-      text-align: left;
-      margin-bottom: 14px;
-    }
-    .login-card label { display: block; margin-bottom: 6px; font-size: 0.875rem; color: var(--text-muted); }
-    .login-card input {
-      width: 100%;
-      background: var(--bg);
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      padding: 12px 14px;
-      color: var(--text);
-      font-size: 1rem;
-      outline: none;
-    }
-    .login-card input:focus { border-color: var(--primary); }
-    .login-card .btn-primary {
-      width: 100%;
-      padding: 12px;
-      font-size: 1rem;
-      margin-top: 8px;
-    }
-  </style>
 </head>
 <body>
   <div class="login-page">
-    <div class="login-card">
-      <div class="brand">
-        <i class="fa-brands fa-whatsapp"></i>
-        <span>KL Bot</span>
-      </div>
-      <div class="login-tabs">
-        <button type="button" id="tabAdminBtn" class="active" onclick="showLoginTab('admin')">Admin</button>
-        <button type="button" id="tabAgentBtn" onclick="showLoginTab('agent')">Agent</button>
-      </div>
-
-      <div id="panelAdmin" class="login-panel active">
-        <h2>Admin login</h2>
-        <div class="form-group">
-          <label>Password</label>
-          <input type="password" id="adminPassword" placeholder="Admin password" onkeypress="if(event.key==='Enter')doAdminLogin()">
-        </div>
-        <button class="btn btn-primary" onclick="doAdminLogin()">
-          <i class="fa-solid fa-lock"></i> Sign in as admin
+    <div class="login-shell">
+      <div class="login-theme-bar">
+        <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle theme" title="Theme">
+          <i class="fa-solid fa-moon"></i>
         </button>
       </div>
+      <div class="login-card">
+        <div class="brand">
+          <img class="brand-logo" src="/logo.svg" alt="" width="40" height="40">
+          <span>BillMaster.AI</span>
+        </div>
+        <p class="login-subtitle">Sign in to manage groups, sessions, and reports.</p>
+        <div class="login-tabs">
+          <button type="button" id="tabAdminBtn" class="active" onclick="showLoginTab('admin')">Admin</button>
+          <button type="button" id="tabAgentBtn" onclick="showLoginTab('agent')">Agent</button>
+          <button type="button" id="tabManagerBtn" onclick="showLoginTab('manager')">Manager</button>
+        </div>
 
-      <div id="panelAgent" class="login-panel">
-        <h2>Agent login</h2>
-        <div class="form-group">
-          <label>Phone number</label>
-          <input type="tel" id="agentPhone" placeholder="e.g. 919876543210" onkeypress="if(event.key==='Enter')doAgentLogin()">
+        <div id="panelAdmin" class="login-panel active">
+          <h2>Admin login</h2>
+          <div class="form-group">
+            <label for="adminIdentifier">Username or phone</label>
+            <input type="text" id="adminIdentifier" placeholder="admin" value="admin" autocomplete="username" onkeypress="if(event.key==='Enter')doAdminLogin()">
+          </div>
+          <p class="login-hint">Use your admin username. Phone also works if it is saved.</p>
+          <div class="form-group">
+            <label for="adminPassword">Password</label>
+            <input type="password" id="adminPassword" placeholder="Admin password" autocomplete="current-password" onkeypress="if(event.key==='Enter')doAdminLogin()">
+          </div>
+          <button class="btn btn-primary" onclick="doAdminLogin()">
+            <i class="fa-solid fa-lock"></i> Sign in as admin
+          </button>
         </div>
-        <div class="form-group">
-          <label>Password</label>
-          <input type="password" id="agentPassword" placeholder="Agent password" onkeypress="if(event.key==='Enter')doAgentLogin()">
+
+        <div id="panelAgent" class="login-panel">
+          <h2>Agent login</h2>
+          <div class="form-group">
+            <label for="agentIdentifier">Username or phone</label>
+            <input type="text" id="agentIdentifier" placeholder="username or 919876543210" autocomplete="username" onkeypress="if(event.key==='Enter')doAgentLogin()">
+          </div>
+          <p class="login-hint">Agents can sign in with username or phone number.</p>
+          <div class="form-group">
+            <label for="agentPassword">Password</label>
+            <input type="password" id="agentPassword" placeholder="Agent password" autocomplete="current-password" onkeypress="if(event.key==='Enter')doAgentLogin()">
+          </div>
+          <button class="btn btn-primary" onclick="doAgentLogin()">
+            <i class="fa-solid fa-user"></i> Sign in as agent
+          </button>
         </div>
-        <button class="btn btn-primary" onclick="doAgentLogin()">
-          <i class="fa-solid fa-user"></i> Sign in as agent
-        </button>
+
+        <div id="panelManager" class="login-panel">
+          <h2>Manager login</h2>
+          <div class="form-group">
+            <label for="managerIdentifier">Username or phone</label>
+            <input type="text" id="managerIdentifier" placeholder="username or 919876543210" autocomplete="username" onkeypress="if(event.key==='Enter')doManagerLogin()">
+          </div>
+          <p class="login-hint">Managers review Excel output and upload final bills for assigned groups.</p>
+          <div class="form-group">
+            <label for="managerPassword">Password</label>
+            <input type="password" id="managerPassword" placeholder="Manager password" autocomplete="current-password" onkeypress="if(event.key==='Enter')doManagerLogin()">
+          </div>
+          <button class="btn btn-primary" onclick="doManagerLogin()">
+            <i class="fa-solid fa-user-tie"></i> Sign in as manager
+          </button>
+        </div>
       </div>
     </div>
   </div>
@@ -137,22 +93,26 @@
     function showLoginTab(which) {
       document.getElementById("tabAdminBtn").classList.toggle("active", which === "admin");
       document.getElementById("tabAgentBtn").classList.toggle("active", which === "agent");
+      document.getElementById("tabManagerBtn").classList.toggle("active", which === "manager");
       document.getElementById("panelAdmin").classList.toggle("active", which === "admin");
       document.getElementById("panelAgent").classList.toggle("active", which === "agent");
+      document.getElementById("panelManager").classList.toggle("active", which === "manager");
     }
     async function doAdminLogin() {
+      const identifier = document.getElementById("adminIdentifier").value.trim();
       const password = document.getElementById("adminPassword").value;
-      if (!password) { showToast("Enter password", "error"); return; }
+      if (!identifier || !password) { showToast("Enter username or phone, and password", "error"); return; }
       try {
         const res = await fetch("/api/login", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ role: "admin", password }),
+          body: JSON.stringify({ role: "admin", identifier, password }),
         });
         const data = await res.json();
         if (data.success && data.role === "admin") {
           localStorage.setItem("authToken", data.token);
           localStorage.setItem("userRole", "admin");
+          localStorage.setItem("username", data.username || identifier);
           window.location.href = "/";
         } else {
           showToast(data.error || "Login failed", "error");
@@ -162,21 +122,46 @@
       }
     }
     async function doAgentLogin() {
-      const phone = document.getElementById("agentPhone").value.trim();
+      const identifier = document.getElementById("agentIdentifier").value.trim();
       const password = document.getElementById("agentPassword").value;
-      if (!phone || !password) { showToast("Enter phone and password", "error"); return; }
+      if (!identifier || !password) { showToast("Enter username or phone, and password", "error"); return; }
       try {
         const res = await fetch("/api/login", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ role: "agent", phone, password }),
+          body: JSON.stringify({ role: "agent", identifier, password }),
         });
         const data = await res.json();
         if (data.success && data.role === "agent") {
           localStorage.setItem("authToken", data.token);
           localStorage.setItem("userRole", "agent");
           localStorage.setItem("agentId", String(data.agentId));
-          window.location.href = "/";
+          localStorage.setItem("username", data.username || identifier);
+          window.location.href = "/agent.html";
+        } else {
+          showToast(data.error || "Login failed", "error");
+        }
+      } catch (e) {
+        showToast("Login error", "error");
+      }
+    }
+    async function doManagerLogin() {
+      const identifier = document.getElementById("managerIdentifier").value.trim();
+      const password = document.getElementById("managerPassword").value;
+      if (!identifier || !password) { showToast("Enter username or phone, and password", "error"); return; }
+      try {
+        const res = await fetch("/api/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ role: "manager", identifier, password }),
+        });
+        const data = await res.json();
+        if (data.success && data.role === "manager") {
+          localStorage.setItem("authToken", data.token);
+          localStorage.setItem("userRole", "manager");
+          localStorage.setItem("managerId", String(data.managerId));
+          localStorage.setItem("username", data.username || identifier);
+          window.location.href = "/manager.html";
         } else {
           showToast(data.error || "Login failed", "error");
         }

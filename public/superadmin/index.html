@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#EEF2F8">
+  <title>Platform console · BillMaster.AI</title>
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
+</head>
+<body>
+  <div class="sidebar-overlay" onclick="closeSidebar()"></div>
+  <div class="app">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <img class="brand-logo" src="/logo.svg" alt="" width="40" height="40">
+        <span>BillMaster.AI</span>
+      </div>
+      <nav>
+        <a href="#" data-tab="overview" class="active" onclick="switchTab('overview', this)"><i class="fa-solid fa-chart-line"></i> Overview</a>
+        <a href="#" data-tab="orgs" onclick="switchTab('orgs', this)"><i class="fa-solid fa-building"></i> Organizations</a>
+        <a href="#" data-tab="plans" onclick="switchTab('plans', this)"><i class="fa-solid fa-tags"></i> Plans &amp; pricing</a>
+      </nav>
+      <div class="sidebar-footer">
+        <button class="btn btn-danger btn-sm" onclick="logout()"><i class="fa-solid fa-right-from-bracket"></i> Logout</button>
+        <small id="saWho"></small>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" class="mobile-menu-btn" onclick="toggleSidebar()" aria-label="Open menu">
+            <i class="fa-solid fa-bars"></i>
+          </button>
+          <div>
+            <h2 id="pageTitle">Overview</h2>
+            <span class="page-greeting" id="pageGreeting">Platform-wide usage across every customer</span>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle theme" title="Theme">
+            <i class="fa-solid fa-moon"></i>
+          </button>
+          <a class="btn btn-secondary btn-sm" href="/pricing" target="_blank" rel="noopener">
+            <i class="fa-solid fa-arrow-up-right-from-square"></i> <span class="btn-label">Pricing page</span>
+          </a>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="openPasswordModal()">
+            <i class="fa-solid fa-key"></i> <span class="btn-label">Password</span>
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="refreshCurrent()">
+            <i class="fa-solid fa-arrows-rotate"></i> <span class="btn-label">Refresh</span>
+          </button>
+        </div>
+      </header>
+
+      <div id="mainTabsBundle">
+        <section id="tab-overview" class="tab active">
+          <div class="stats-grid">
+            <div class="stat-card">
+              <div class="stat-icon bg-blue"><i class="fa-solid fa-building"></i></div>
+              <div class="stat-info"><h3 id="ovOrgs">0</h3><p>Organizations</p></div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-icon bg-green"><i class="fa-solid fa-message"></i></div>
+              <div class="stat-info"><h3 id="ovToday">0</h3><p>Messages today</p></div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-icon bg-purple"><i class="fa-solid fa-calendar"></i></div>
+              <div class="stat-info"><h3 id="ovMonth">0</h3><p>Messages this month</p></div>
+            </div>
+            <div class="stat-card">
+              <div class="stat-icon bg-orange"><i class="fa-solid fa-database"></i></div>
+              <div class="stat-info"><h3 id="ovTotal">0</h3><p>Messages all time</p></div>
+            </div>
+          </div>
+          <div class="analytics-grid sa-analytics">
+            <div class="card analytics-card">
+              <div class="card-header"><h3><i class="fa-solid fa-chart-line"></i> Messages, last 14 days</h3></div>
+              <div class="card-body chart-wrap"><canvas id="chartPlatformSeries"></canvas></div>
+            </div>
+            <div class="card analytics-card">
+              <div class="card-header"><h3><i class="fa-solid fa-chart-column"></i> Messages this month by organization</h3></div>
+              <div class="card-body chart-wrap"><canvas id="chartOrgUsage"></canvas></div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h3>Usage vs plan limit</h3>
+              <span class="sa-muted" id="ovOverLimit"></span>
+            </div>
+            <div class="table-responsive">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Organization</th><th>Plan</th><th>This month</th><th>Limit</th><th>Usage</th><th></th></tr>
+                </thead>
+                <tbody id="usageTable"><tr><td colspan="6" class="empty">Loading…</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section id="tab-orgs" class="tab">
+          <div class="page-toolbar">
+            <p class="page-toolbar-hint">Open any customer’s admin panel, change their plan, or disable access.</p>
+            <button class="btn btn-primary" onclick="openOrgModal()"><i class="fa-solid fa-plus"></i> New organization</button>
+          </div>
+          <div class="card">
+            <div class="table-responsive">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Organization</th><th>Admin</th><th>Plan</th><th>Groups</th><th>Agents</th><th>Managers</th><th>Messages</th><th>Status</th><th></th></tr>
+                </thead>
+                <tbody id="orgsTable"><tr><td colspan="9" class="empty">Loading…</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+
+        <section id="tab-plans" class="tab">
+          <div class="page-toolbar">
+            <p class="page-toolbar-hint">Public plans appear on the customer pricing page.</p>
+            <button class="btn btn-primary" onclick="openPlanModal()"><i class="fa-solid fa-plus"></i> New plan</button>
+          </div>
+          <div class="card">
+            <div class="table-responsive">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Plan</th><th>Price / month</th><th>Messages / month</th><th>Groups</th><th>Agents</th><th>Visibility</th><th></th></tr>
+                </thead>
+                <tbody id="plansTable"><tr><td colspan="7" class="empty">Loading…</td></tr></tbody>
+              </table>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <div class="modal" id="orgModal">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3 id="orgModalTitle">New organization</h3>
+        <button class="close-btn" onclick="closeModal('orgModal')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="orgId">
+        <div class="form-group">
+          <label for="orgName">Organization name</label>
+          <input type="text" id="orgName" placeholder="Acme Traders">
+        </div>
+        <div class="form-group">
+          <label for="orgPlan">Plan</label>
+          <select id="orgPlan"></select>
+        </div>
+        <div class="form-group" id="orgStatusGroup" hidden>
+          <label for="orgStatus">Status</label>
+          <select id="orgStatus">
+            <option value="active">Active</option>
+            <option value="disabled">Disabled</option>
+          </select>
+        </div>
+        <div id="orgAdminFields">
+          <div class="form-group">
+            <label for="orgAdminUsername">Admin username</label>
+            <input type="text" id="orgAdminUsername" placeholder="acme_admin" autocomplete="off">
+          </div>
+          <div class="form-group">
+            <label for="orgAdminPhone">Admin phone (optional)</label>
+            <input type="text" id="orgAdminPhone" placeholder="919876543210" autocomplete="off">
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="orgAdminPassword" id="orgAdminPasswordLabel">Admin password</label>
+          <input type="password" id="orgAdminPassword" autocomplete="new-password">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" onclick="closeModal('orgModal')">Cancel</button>
+        <button class="btn btn-primary" onclick="saveOrg()">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal" id="planModal">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3 id="planModalTitle">New plan</h3>
+        <button class="close-btn" onclick="closeModal('planModal')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="planId">
+        <div class="form-group">
+          <label for="planName">Name</label>
+          <input type="text" id="planName" placeholder="Pro">
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="planPrice">Price / month</label>
+            <input type="number" id="planPrice" min="0" step="1">
+          </div>
+          <div class="form-group">
+            <label for="planCurrency">Currency</label>
+            <input type="text" id="planCurrency" value="INR" maxlength="8">
+          </div>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="planMessages">Messages / month</label>
+            <input type="number" id="planMessages" min="0" placeholder="Unlimited">
+          </div>
+          <div class="form-group">
+            <label for="planGroups">Max groups</label>
+            <input type="number" id="planGroups" min="0" placeholder="Unlimited">
+          </div>
+          <div class="form-group">
+            <label for="planAgents">Max agents</label>
+            <input type="number" id="planAgents" min="0" placeholder="Unlimited">
+          </div>
+        </div>
+        <div class="form-group">
+          <label for="planFeatures">Features (one per line)</label>
+          <textarea id="planFeatures" rows="4"></textarea>
+        </div>
+        <div class="form-row">
+          <div class="form-group">
+            <label for="planSort">Sort order</label>
+            <input type="number" id="planSort" value="0">
+          </div>
+          <div class="form-group">
+            <label class="checkbox-label"><input type="checkbox" id="planPublic" checked> Show on pricing page</label>
+            <label class="checkbox-label"><input type="checkbox" id="planActive" checked> Active</label>
+          </div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" onclick="closeModal('planModal')">Cancel</button>
+        <button class="btn btn-primary" onclick="savePlan()">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal" id="saPasswordModal">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3>Super Admin credentials</h3>
+        <button class="close-btn" onclick="closeModal('saPasswordModal')">&times;</button>
+      </div>
+      <div class="modal-body">
+        <div class="form-group">
+          <label for="saNewUsername">Username</label>
+          <input type="text" id="saNewUsername" autocomplete="username">
+        </div>
+        <div class="form-group">
+          <label for="saCurrentPassword">Current password</label>
+          <input type="password" id="saCurrentPassword" autocomplete="current-password">
+        </div>
+        <div class="form-group">
+          <label for="saNewPassword">New password (min 6 chars)</label>
+          <input type="password" id="saNewPassword" autocomplete="new-password">
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" onclick="closeModal('saPasswordModal')">Cancel</button>
+        <button class="btn btn-primary" onclick="saveSuperAdminPassword()">Update</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <script src="/superadmin/superadmin.js"></script>
+</body>
+</html>

@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="BillMaster.AI">
+  <defs>
+    <linearGradient id="bm" x1="8" y1="4" x2="56" y2="60" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#2F5BFF"/>
+      <stop offset="1" stop-color="#1D4ED8"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="16" fill="url(#bm)"/>
+  <path fill="#fff" d="M20 12h18l10 10v30a4 4 0 0 1-4 4H20a4 4 0 0 1-4-4V16a4 4 0 0 1 4-4z"/>
+  <path fill="#BFDBFE" d="M38 12v8a2 2 0 0 0 2 2h8"/>
+  <rect x="22" y="28" width="20" height="3" rx="1.5" fill="#2F5BFF"/>
+  <rect x="22" y="35" width="16" height="3" rx="1.5" fill="#93C5FD"/>
+  <rect x="22" y="42" width="12" height="3" rx="1.5" fill="#93C5FD"/>
+  <circle cx="46" cy="46" r="9" fill="#22C55E"/>
+  <path fill="#fff" d="M43.2 46.1l2.1 2.1 4-4.2 1.5 1.4-5.5 5.8-3.6-3.6z"/>
+</svg>

@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="robots" content="noindex, nofollow">
+  <meta name="theme-color" content="#EEF2F8">
+  <title>Platform console · BillMaster.AI</title>
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
+</head>
+<body>
+  <div class="login-page sa-login-page">
+    <div class="login-shell">
+      <div class="login-theme-bar">
+        <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle theme" title="Theme">
+          <i class="fa-solid fa-moon"></i>
+        </button>
+      </div>
+      <div class="login-card">
+        <div class="brand">
+          <img class="brand-logo" src="/logo.svg" alt="" width="40" height="40">
+          <span>BillMaster.AI</span>
+        </div>
+        <p class="login-subtitle">Platform console</p>
+        <div class="login-panel active">
+          <div class="form-group">
+            <label for="saUsername">Username</label>
+            <input type="text" id="saUsername" autocomplete="username" onkeypress="if(event.key==='Enter')doLogin()">
+          </div>
+          <div class="form-group">
+            <label for="saPassword">Password</label>
+            <input type="password" id="saPassword" autocomplete="current-password" onkeypress="if(event.key==='Enter')doLogin()">
+          </div>
+          <button class="btn btn-primary" onclick="doLogin()">
+            <i class="fa-solid fa-shield-halved"></i> Sign in
+          </button>
+        </div>
+      </div>
+    </div>
+  </div>
+  <div id="toast" class="toast"></div>
+  <script>
+    if (localStorage.getItem("superadminToken")) {
+      fetch("/api/superadmin/me", { headers: { "x-superadmin-token": localStorage.getItem("superadminToken") } })
+        .then((r) => { if (r.ok) window.location.replace("/superadmin"); });
+    }
+    function showToast(message, type = "success") {
+      const toast = document.getElementById("toast");
+      toast.textContent = message;
+      toast.className = "toast " + type + " show";
+      setTimeout(() => toast.classList.remove("show"), 3500);
+    }
+    async function doLogin() {
+      const username = document.getElementById("saUsername").value.trim();
+      const password = document.getElementById("saPassword").value;
+      if (!username || !password) { showToast("Enter username and password", "error"); return; }
+      try {
+        const res = await fetch("/api/superadmin/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username, password }),
+        });
+        const data = await res.json();
+        if (data.success) {
+          localStorage.setItem("superadminToken", data.token);
+          localStorage.setItem("superadminUser", data.username);
+          window.location.href = "/superadmin";
+        } else {
+          showToast(data.error || "Login failed", "error");
+        }
+      } catch {
+        showToast("Login error", "error");
+      }
+    }
+  </script>
+</body>
+</html>

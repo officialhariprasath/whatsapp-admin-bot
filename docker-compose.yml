@@ -1,0 +1,21 @@
+services:
+  db:
+    image: postgres:16
+    container_name: kl-dashboard-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: kl_user
+      POSTGRES_PASSWORD: kl_pass
+      POSTGRES_DB: whatsapp_admin_bot
+    ports:
+      - "5433:5432"
+    volumes:
+      - kl_dashboard_pg_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U kl_user -d whatsapp_admin_bot"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  kl_dashboard_pg_data:

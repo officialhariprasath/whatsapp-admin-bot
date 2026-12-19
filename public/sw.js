@@ -1,10 +1,17 @@
-const CACHE_NAME = "kl-bot-v6";
+const CACHE_NAME = "billmaster-v13";
 const APP_SHELL = [
   "/",
   "/index.html",
   "/login.html",
+  "/agent.html",
+  "/manager.html",
   "/style.css",
+  "/theme.js",
   "/app.js",
+  "/agent.js",
+  "/manager.js",
+  "/pricing.html",
+  "/logo.svg",
   "/manifest.webmanifest",
   "/icon.svg",
   "/offline.html",
@@ -33,7 +40,7 @@ self.addEventListener("fetch", (event) => {
   if (event.request.method !== "GET") return;
 
   const url = new URL(event.request.url);
-  if (url.pathname.startsWith("/api/")) return;
+  if (url.pathname.startsWith("/api/") || url.pathname.startsWith("/superadmin")) return;
 
   event.respondWith(
     caches.match(event.request).then((cached) => {

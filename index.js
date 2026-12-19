@@ -15,6 +15,64 @@ const multer = require("multer");
 require("dotenv").config();
 
 const db = require("./db");
+const { normalizePhoneDigits, canonicalPhone, phonesMatch } = require("./phone");
+const {
+  verifyPassword,
+  hashPassword,
+  createSessionToken,
+  tokensEqual,
+} = require("./auth");
+const { decideWhatsappAccess } = require("./access");
+const {
+  normalizeUsername,
+  isValidUsername,
+  looksLikePhone,
+  loginIdentifier,
+} = require("./identity");
+const { todayIndia } = require("./time");
+const { buildDashboardGroupRow, flattenMasterReportRows } = require("./dashboard-map");
+const WHATSAPP_DENIED =
+  "This WhatsApp number is not registered. Ask an admin to add you as an agent.";
+const whatsappOutbox = [];
+
+function whatsappStubEnabled() {
+  return process.env.WHATSAPP_STUB === "1";
+}
+
+async function resolveWhatsappAccess(from) {
+  const [agentRow, tenantAdminRow] = await Promise.all([
+    db.getAgentByPhoneDigits(from),
+    db.getTenantAdminByPhoneDigits(from),
+  ]);
+  const decision = decideWhatsappAccess({
+    from,
+    adminPhones: process.env.ADMIN_WHATSAPP_PHONES || "",
+    agent: agentRow,
+    tenantAdmin: tenantAdminRow,
+  });
+  const orgIdToCheck =
+    decision.role === "agent"
+      ? decision.agent?.org_id
+      : decision.role === "admin"
+        ? decision.orgId
+        : null;
+  if (orgIdToCheck != null) {
+    const org = await db.getOrganization(orgIdToCheck);
+    if (!org || org.status !== "active") {
+      return { role: "denied" };
+    }
+  }
+  return decision;
+}
+
+async function whatsappCanAccessGroup(access, code) {
+  if (!access || access.role === "denied") return false;
+  if (access.role === "agent") return db.agentCanAccessGroup(access.agent.id, code);
+  if (access.role === "admin" && access.orgId != null) {
+    return db.groupInOrg(code, access.orgId);
+  }
+  return access.role === "admin";
+}
 
 const app = express();
 const httpServer = createServer(app);
@@ -27,12 +85,27 @@ app.get("/group/:code/slots", (req, res) => {
   res.sendFile(path.join(__dirname, "public", "index.html"));
 });
 
+app.use("/superadmin", (req, res, next) => {
+  res.setHeader("X-Robots-Tag", "noindex, nofollow");
+  res.setHeader("Cache-Control", "no-store");
+  next();
+});
+app.get(["/superadmin/login", "/superadmin/login/"], (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "superadmin", "login.html"));
+});
+app.get(["/superadmin", "/superadmin/"], (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "superadmin", "index.html"));
+});
+app.get("/pricing", (req, res) => {
+  res.sendFile(path.join(__dirname, "public", "pricing.html"));
+});
+
 app.use(express.static("public"));
 
-const userState = {}; // temporary state for interactive selections
+const userState = {}; // in-memory cache; DB whatsapp_picks is the source of truth
 
 function today() {
-  return new Date().toISOString().split("T")[0];
+  return todayIndia();
 }
 
 function emitUpdate() {
@@ -86,6 +159,56 @@ const billImageUpload = multer({
   },
 });
 
+async function userCanAccessGroup(user, groupCode) {
+  if (!user) return false;
+  if (user.role === "admin") return db.groupInOrg(groupCode, user.orgId);
+  if (user.role === "agent") return db.agentCanAccessGroup(user.agentId, groupCode);
+  if (user.role === "manager") return db.managerCanAccessGroup(user.managerId, groupCode);
+  return false;
+}
+
+async function groupsForUser(user) {
+  if (user.role === "admin") return db.getGroups(user.orgId);
+  if (user.role === "manager") return db.getGroupsForManager(user.managerId);
+  return db.getGroupsForAgent(user.agentId);
+}
+
+async function sessionsForUser(user, date) {
+  if (user.role === "admin") return db.getSessions(date, user.orgId);
+  if (user.role === "manager") return db.getSessionsForManager(user.managerId, date);
+  return db.getSessionsForAgent(user.agentId, date);
+}
+
+async function statsForUser(user, date) {
+  if (user.role === "admin") return db.getDashboardStats(date, user.orgId);
+  if (user.role === "manager") return db.getDashboardStatsForManager(user.managerId, date);
+  return db.getDashboardStatsForAgent(user.agentId, date);
+}
+
+function scopeOptsForUser(user) {
+  if (user.role === "manager") return { managerId: user.managerId };
+  if (user.role === "agent") return { agentId: user.agentId };
+  return { orgId: user.orgId };
+}
+
+/** True if username is taken by any staff/admin account across all orgs. */
+async function usernameTaken(username, { exceptTenantAdminId = null } = {}) {
+  if (!username) return false;
+  const admin = await db.getTenantAdminByUsername(username);
+  if (admin && admin.id !== exceptTenantAdminId) return true;
+  if (await db.getAgentByUsername(username)) return true;
+  if (await db.getManagerByUsername(username)) return true;
+  return false;
+}
+
+async function assertGroupAccess(req, res, code) {
+  if (!(await userCanAccessGroup(req.user, code))) {
+    res.status(403).json({ error: "Forbidden" });
+    return false;
+  }
+  return true;
+}
+
 async function loadSessionBillForRequest(req, res) {
   const sessionId = Number(req.params.id);
   if (!Number.isFinite(sessionId)) {
@@ -97,17 +220,36 @@ async function loadSessionBillForRequest(req, res) {
     res.status(404).json({ error: "Bill not found" });
     return null;
   }
-  if (
-    req.user.role === "agent" &&
-    !(await db.agentCanAccessGroup(req.user.agentId, session.group_code))
-  ) {
+  if (!(await userCanAccessGroup(req.user, session.group_code))) {
     res.status(403).json({ error: "Forbidden" });
     return null;
   }
   return session;
 }
 
+/** Admin or manager may upload/remove bills (manager must own the group). */
+async function requireAdminOrManagerBillAccess(req, res, next) {
+  if (req.user?.role !== "manager" && req.user?.role !== "admin") {
+    return res.status(403).json({ error: "Managers or admin only" });
+  }
+  const sessionId = Number(req.params.id);
+  if (!Number.isFinite(sessionId)) {
+    return res.status(400).json({ error: "Invalid session" });
+  }
+  const session = await db.getSessionById(sessionId);
+  if (!session) return res.status(404).json({ error: "Session not found" });
+  if (!(await userCanAccessGroup(req.user, session.group_code))) {
+    return res.status(403).json({ error: "Forbidden" });
+  }
+  req.billSession = session;
+  next();
+}
+
 async function uploadWhatsAppMediaForDocument(filePath, fileName) {
+  if (whatsappStubEnabled()) {
+    whatsappOutbox.push({ type: "media", filePath, fileName });
+    return "stub-media-id";
+  }
   const form = new FormData();
   form.append("messaging_product", "whatsapp");
   form.append("file", fs.createReadStream(filePath), {
@@ -135,6 +277,10 @@ async function uploadWhatsAppMediaForDocument(filePath, fileName) {
 }
 
 async function sendWhatsAppDocumentMessage(to, mediaId, fileName, caption) {
+  if (whatsappStubEnabled()) {
+    whatsappOutbox.push({ to, type: "document", mediaId, fileName, caption });
+    return;
+  }
   await axios.post(
     `https://graph.facebook.com/v23.0/${process.env.PHONE_NUMBER_ID}/messages`,
     {
@@ -255,27 +401,75 @@ async function buildSessionWorkbookFromTemplate(messages, outputPath) {
   fs.writeFileSync(outputPath, outBuffer);
 }
 
-function normalizePhoneDigits(phone) {
-  return String(phone || "").replace(/\D/g, "");
-}
-
 // ---------------- AUTH MIDDLEWARE ----------------
 async function resolveUser(req, res, next) {
   const token = req.headers["x-auth-token"] || req.query.token;
   if (!token) {
     return res.status(401).json({ error: "Unauthorized" });
   }
-  const adminPassword = await db.getSetting("admin_password");
-  if (token === adminPassword) {
-    req.user = { role: "admin" };
-    return next();
+  const t = String(token);
+  let user = null;
+  const tenantAdmin = await db.getTenantAdminBySessionToken(t);
+  if (tenantAdmin && tokensEqual(t, String(tenantAdmin.session_token || ""))) {
+    user = {
+      role: "admin",
+      orgId: tenantAdmin.org_id,
+      tenantAdminId: tenantAdmin.id,
+      username: tenantAdmin.username,
+    };
   }
-  const agent = await db.getAgentBySessionToken(token);
-  if (agent) {
-    req.user = { role: "agent", agentId: agent.id, phone: agent.phone };
-    return next();
+  if (!user) {
+    const imp = await db.getImpersonation(t);
+    if (imp) {
+      user = {
+        role: "admin",
+        orgId: imp.org_id,
+        impersonating: true,
+        superAdminId: imp.super_admin_id,
+        orgName: imp.org_name,
+      };
+    }
   }
-  res.status(401).json({ error: "Unauthorized" });
+  if (!user) {
+    const agent = await db.getAgentBySessionToken(t);
+    if (agent) {
+      user = {
+        role: "agent",
+        orgId: agent.org_id,
+        agentId: agent.id,
+        phone: agent.phone,
+        username: agent.username,
+      };
+    }
+  }
+  if (!user) {
+    const manager = await db.getManagerBySessionToken(t);
+    if (manager) {
+      user = {
+        role: "manager",
+        orgId: manager.org_id,
+        managerId: manager.id,
+        phone: manager.phone,
+        username: manager.username,
+      };
+    }
+  }
+  if (!user) return res.status(401).json({ error: "Unauthorized" });
+  if (!user.impersonating) {
+    const org = await db.getOrganization(user.orgId);
+    if (!org || org.status !== "active") {
+      return res.status(403).json({ error: "This account has been disabled. Contact support." });
+    }
+  }
+  req.user = user;
+  next();
+}
+
+function denyImpersonation(req, res, next) {
+  if (req.user?.impersonating) {
+    return res.status(403).json({ error: "Not available while viewing as Super Admin" });
+  }
+  next();
 }
 
 function requireAdmin(req, res, next) {
@@ -288,6 +482,20 @@ function requireAdmin(req, res, next) {
 function requireAgent(req, res, next) {
   if (req.user?.role !== "agent") {
     return res.status(403).json({ error: "Agent only" });
+  }
+  next();
+}
+
+function requireManager(req, res, next) {
+  if (req.user?.role !== "manager") {
+    return res.status(403).json({ error: "Manager only" });
+  }
+  next();
+}
+
+function denyAgentExcel(req, res, next) {
+  if (req.user?.role === "agent") {
+    return res.status(403).json({ error: "Excel download is not available for agents" });
   }
   next();
 }
@@ -312,15 +520,19 @@ app.post("/webhook", async (req, res) => {
 
     const from = msg.from;
 
+    const access = await resolveWhatsappAccess(from);
+
     if (msg.type === "text") {
       const text = msg.text.body.trim();
 
-      if (text.toLowerCase() === "/start") {
+      if (access.role === "denied") {
+        await sendText(from, WHATSAPP_DENIED);
+      } else if (text.toLowerCase() === "/start") {
         await sendGroupList(from);
       } else if (text.toLowerCase() === "/end") {
         await finishSession(from);
       } else {
-        const session = await db.getActiveSession(from, today());
+        const session = await db.getAnyActiveSessionForOwner(from);
         if (session) {
           await db.addMessage(session.id, text);
           emitUpdate();
@@ -332,29 +544,66 @@ app.post("/webhook", async (req, res) => {
       const reply = msg.interactive.list_reply.id;
 
       if (reply.startsWith("GROUP_")) {
-        const code = reply.replace("GROUP_", "");
-        userState[from] = { group: code };
-        await sendTimeList(from, code);
+        if (access.role === "denied") {
+          await sendText(from, WHATSAPP_DENIED);
+        } else {
+          const code = reply.replace("GROUP_", "");
+          if (!(await whatsappCanAccessGroup(access, code))) {
+            await sendText(from, "You are not assigned to this group.");
+          } else {
+            userState[from] = { group: code };
+            await db.setWhatsappPick(from, code);
+            await sendTimeList(from, code);
+          }
+        }
       } else if (reply.startsWith("TIME_")) {
         const slot = reply.replace("TIME_", "");
-        const group = userState[from]?.group;
-        if (!group) return res.sendStatus(200);
+        const picked = userState[from]?.group || (await db.getWhatsappPick(from))?.group_code;
+        const group = picked ? String(picked).toUpperCase() : "";
+        if (!group) {
+          await sendText(from, "Please choose a group again with /start, then pick a time.");
+          return res.sendStatus(200);
+        }
 
-        const digits = normalizePhoneDigits(from);
-        const agentRow = await db.getAgentByPhoneDigits(digits);
-        if (agentRow && !(await db.agentCanAccessGroup(agentRow.id, group))) {
+        if (access.role === "denied") {
+          await sendText(from, WHATSAPP_DENIED);
+        } else if (!(await whatsappCanAccessGroup(access, group))) {
           await sendText(from, "You are not assigned to this group.");
         } else {
-          const existing = await db.getSessionByKey(group, slot, today());
-          if (existing && ["started", "receiving"].includes(existing.status)) {
-            await sendText(from, `${group} for ${slot} is already active by another admin.`);
-          } else {
-            await db.createSession(group, slot, from, today());
+          const ownActive = await db.getAnyActiveSessionForOwner(from);
+          if (ownActive) {
             await sendText(
               from,
-              `✅ Session started for ${group} - ${slot}\nForward messages now.\nSend /end when finished.`
+              `You already have an active session (${ownActive.group_code} - ${ownActive.slot}). Send /end first.`
             );
-            emitUpdate();
+          } else {
+            const existing = await db.getSessionByKey(group, slot, today());
+            if (existing && ["started", "receiving"].includes(existing.status)) {
+              await sendText(from, `${group} for ${slot} is already active by another admin.`);
+            } else {
+              try {
+                await db.createSession(group, slot, from, today());
+                delete userState[from];
+                await db.clearWhatsappPick(from);
+                await sendText(
+                  from,
+                  `✅ Session started for ${group} - ${slot}\nForward messages now.\nSend /end when finished.`
+                );
+                emitUpdate();
+              } catch (err) {
+                if (err && (err.code === "SESSION_CONFLICT" || err.code === "23505")) {
+                  const ownerConflict = String(err.constraint || "").includes("owner");
+                  await sendText(
+                    from,
+                    ownerConflict
+                      ? "You already have an active session. Send /end first."
+                      : `${group} for ${slot} is already active by another admin.`
+                  );
+                } else {
+                  throw err;
+                }
+              }
+            }
           }
         }
       }
@@ -370,11 +619,15 @@ app.post("/webhook", async (req, res) => {
 
 // ---------------- SEND GROUP LIST ----------------
 async function sendGroupList(to) {
-  const digits = normalizePhoneDigits(to);
-  const agentRow = await db.getAgentByPhoneDigits(digits);
-  const groups = agentRow
-    ? await db.getGroupsForWhatsappPhone(digits)
-    : await db.getGroups();
+  const access = await resolveWhatsappAccess(to);
+  if (access.role === "denied") {
+    await sendText(to, WHATSAPP_DENIED);
+    return;
+  }
+  const groups =
+    access.role === "admin"
+      ? await db.getGroups(access.orgId ?? null)
+      : await db.getGroupsForAgent(access.agent.id);
   const rows = groups.map((g) => ({ id: "GROUP_" + g.code, title: g.code }));
   if (!rows.length) {
     await sendText(to, "No groups available for your account. Ask an admin to assign you to groups.");
@@ -385,11 +638,14 @@ async function sendGroupList(to) {
 
 // ---------------- SEND TIME LIST ----------------
 async function sendTimeList(to, code) {
+  const access = await resolveWhatsappAccess(to);
+  if (access.role === "denied") {
+    await sendText(to, WHATSAPP_DENIED);
+    return;
+  }
   const group = await db.getGroup(code);
   if (!group) return;
-  const digits = normalizePhoneDigits(to);
-  const agentRow = await db.getAgentByPhoneDigits(digits);
-  if (agentRow && !(await db.agentCanAccessGroup(agentRow.id, code))) {
+  if (!(await whatsappCanAccessGroup(access, code))) {
     await sendText(to, "You are not assigned to this group.");
     return;
   }
@@ -399,30 +655,44 @@ async function sendTimeList(to, code) {
 
 // ---------------- GENERIC LIST ----------------
 async function sendList(to, title, body, rows) {
-  await axios.post(
-    `https://graph.facebook.com/v23.0/${process.env.PHONE_NUMBER_ID}/messages`,
-    {
-      messaging_product: "whatsapp",
-      to,
-      type: "interactive",
-      interactive: {
-        type: "list",
-        header: { type: "text", text: title },
-        body: { text: body },
-        action: { button: "Open List", sections: [{ title: "Options", rows }] },
+  if (whatsappStubEnabled()) {
+    whatsappOutbox.push({ to, type: "list", title, body, rows });
+    return;
+  }
+  // Meta Cloud API allows at most 10 rows per interactive list message
+  for (let offset = 0; offset < rows.length; offset += 10) {
+    const chunk = rows.slice(offset, offset + 10);
+    const pageSuffix =
+      rows.length > 10 ? ` (${Math.floor(offset / 10) + 1}/${Math.ceil(rows.length / 10)})` : "";
+    await axios.post(
+      `https://graph.facebook.com/v23.0/${process.env.PHONE_NUMBER_ID}/messages`,
+      {
+        messaging_product: "whatsapp",
+        to,
+        type: "interactive",
+        interactive: {
+          type: "list",
+          header: { type: "text", text: `${title}${pageSuffix}`.slice(0, 60) },
+          body: { text: body },
+          action: { button: "Open List", sections: [{ title: "Options", rows: chunk }] },
+        },
       },
-    },
-    {
-      headers: {
-        Authorization: `Bearer ${process.env.WHATSAPP_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-    }
-  );
+      {
+        headers: {
+          Authorization: `Bearer ${process.env.WHATSAPP_TOKEN}`,
+          "Content-Type": "application/json",
+        },
+      }
+    );
+  }
 }
 
 // ---------------- SEND TEXT ----------------
 async function sendText(to, body) {
+  if (whatsappStubEnabled()) {
+    whatsappOutbox.push({ to, type: "text", body });
+    return;
+  }
   await axios.post(
     `https://graph.facebook.com/v23.0/${process.env.PHONE_NUMBER_ID}/messages`,
     {
@@ -442,7 +712,7 @@ async function sendText(to, body) {
 
 // ---------------- END SESSION ----------------
 async function finishSession(from) {
-  const session = await db.getActiveSession(from, today());
+  const session = await db.getAnyActiveSessionForOwner(from);
   if (!session) {
     await sendText(from, "❌ No active session.");
     return;
@@ -475,52 +745,141 @@ async function finishSession(from) {
 // ---------------- AUTH: LOGIN ----------------
 app.post("/api/login", async (req, res) => {
   try {
-    const { role, password, phone } = req.body || {};
-    if (role === "agent" || (phone && !role)) {
-      const digits = normalizePhoneDigits(phone);
-      if (!digits || !password) {
-        return res.status(400).json({ error: "Phone and password required" });
+    const { role, password } = req.body || {};
+    const identifier = loginIdentifier(req.body || {});
+    if (!identifier || !password) {
+      return res.status(400).json({ error: "Username or phone, and password, are required" });
+    }
+
+    async function tryStaffLogin(kind) {
+      const getters =
+        kind === "manager"
+          ? {
+              byUser: db.getManagerByUsername,
+              byPhone: db.getManagerByPhoneDigits,
+              withHash: db.getManagerWithHash,
+              setToken: db.setManagerSessionToken,
+            }
+          : {
+              byUser: db.getAgentByUsername,
+              byPhone: db.getAgentByPhoneDigits,
+              withHash: db.getAgentWithHash,
+              setToken: db.setAgentSessionToken,
+            };
+      let found = await getters.byUser(identifier);
+      if (!found && looksLikePhone(identifier)) {
+        found = await getters.byPhone(identifier);
       }
-      const found = await db.getAgentByPhoneDigits(digits);
-      if (!found) {
-        return res.status(401).json({ error: "Invalid phone or password" });
-      }
-      const full = await db.getAgentWithHash(found.id);
+      if (!found) return null;
+      const full = await getters.withHash(found.id);
       if (!bcrypt.compareSync(password, full.password_hash)) {
-        return res.status(401).json({ error: "Invalid phone or password" });
+        return { error: 401 };
       }
+      const org = await db.getOrganization(full.org_id);
+      if (!org || org.status !== "active") return { error: 403 };
       const sessionToken = crypto.randomBytes(32).toString("hex");
-      await db.setAgentSessionToken(found.id, sessionToken);
-      return res.json({
+      await getters.setToken(found.id, sessionToken);
+      if (kind === "manager") {
+        return {
+          success: true,
+          role: "manager",
+          token: sessionToken,
+          managerId: found.id,
+          phone: found.phone,
+          username: found.username,
+        };
+      }
+      return {
         success: true,
         role: "agent",
         token: sessionToken,
         agentId: found.id,
         phone: found.phone,
-      });
+        username: found.username,
+      };
     }
 
-    const adminPassword = await db.getSetting("admin_password");
-    if (password === adminPassword) {
-      return res.json({ success: true, role: "admin", token: adminPassword });
+    const DISABLED_MSG = "This account has been disabled. Contact support.";
+
+    if (role === "agent") {
+      const result = await tryStaffLogin("agent");
+      if (result?.error === 403) return res.status(403).json({ error: DISABLED_MSG });
+      if (result?.error === 401 || !result) {
+        return res.status(401).json({ error: "Invalid username/phone or password" });
+      }
+      return res.json(result);
     }
-    res.status(401).json({ error: "Invalid password" });
+
+    if (role === "manager") {
+      const result = await tryStaffLogin("manager");
+      if (result?.error === 403) return res.status(403).json({ error: DISABLED_MSG });
+      if (result?.error === 401 || !result) {
+        return res.status(401).json({ error: "Invalid username/phone or password" });
+      }
+      return res.json(result);
+    }
+
+    // Auto-detect: agent → manager → admin
+    if (!role) {
+      const asAgent = await tryStaffLogin("agent");
+      if (asAgent && !asAgent.error) return res.json(asAgent);
+      if (asAgent?.error === 403) return res.status(403).json({ error: DISABLED_MSG });
+      if (asAgent?.error === 401) {
+        return res.status(401).json({ error: "Invalid username/phone or password" });
+      }
+      const asManager = await tryStaffLogin("manager");
+      if (asManager && !asManager.error) return res.json(asManager);
+      if (asManager?.error === 403) return res.status(403).json({ error: DISABLED_MSG });
+      if (asManager?.error === 401) {
+        return res.status(401).json({ error: "Invalid username/phone or password" });
+      }
+    }
+
+    const tenantAdmin = await db.getTenantAdminByLogin(normalizeUsername(identifier) || identifier);
+    if (tenantAdmin && verifyPassword(password, tenantAdmin.password_hash)) {
+      const org = await db.getOrganization(tenantAdmin.org_id);
+      if (!org || org.status !== "active") {
+        return res.status(403).json({ error: "This account has been disabled. Contact support." });
+      }
+      const sessionToken = createSessionToken();
+      await db.updateTenantAdmin(tenantAdmin.id, { sessionToken });
+      return res.json({
+        success: true,
+        role: "admin",
+        token: sessionToken,
+        username: tenantAdmin.username,
+        orgId: tenantAdmin.org_id,
+        orgName: org.name,
+      });
+    }
+    res.status(401).json({ error: "Invalid username/phone or password" });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
 app.get("/api/me", resolveUser, async (req, res) => {
-  res.json(req.user);
+  const org = await db.getOrganization(req.user.orgId);
+  const orgInfo = { orgId: req.user.orgId, orgName: org?.name || "" };
+  if (req.user.role === "admin") {
+    let username = req.user.username;
+    if (!username) {
+      const primary = await db.getPrimaryTenantAdmin(req.user.orgId);
+      username = primary?.username || "admin";
+    }
+    return res.json({ ...req.user, ...orgInfo, username });
+  }
+  if (req.user.role === "manager") {
+    const canEdit = await db.managersCanEditGroups(req.user.orgId);
+    return res.json({ ...req.user, ...orgInfo, managers_can_edit_groups: canEdit });
+  }
+  res.json({ ...req.user, ...orgInfo });
 });
 
 // ---------------- API: GROUPS (Protected) ----------------
 app.get("/api/groups", resolveUser, async (req, res) => {
   try {
-    const groups =
-      req.user.role === "admin"
-        ? await db.getGroups()
-        : await db.getGroupsForAgent(req.user.agentId);
+    const groups = await groupsForUser(req.user);
     res.json(groups);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -529,29 +888,21 @@ app.get("/api/groups", resolveUser, async (req, res) => {
 
 app.post("/api/groups", resolveUser, requireAdmin, async (req, res) => {
   try {
-    const { code, times, agentIds } = req.body;
+    const { code, times, agentIds, managerIds } = req.body;
     if (!code || !Array.isArray(times) || times.length === 0) {
       return res.status(400).json({ error: "Invalid group data" });
     }
-    await db.addGroup(code.trim().toUpperCase(), times, Array.isArray(agentIds) ? agentIds : []);
-    emitUpdate();
-    res.json({ success: true });
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
-});
-
-app.put("/api/groups/:code", resolveUser, requireAdmin, async (req, res) => {
-  try {
-    const { newCode, times, agentIds } = req.body;
-    if (!newCode || !Array.isArray(times) || times.length === 0) {
-      return res.status(400).json({ error: "Invalid group data" });
+    const normalized = code.trim().toUpperCase();
+    if (await db.getGroup(normalized)) {
+      return res.status(409).json({ error: "Group code already exists" });
     }
-    await db.updateGroup(
-      req.params.code,
-      newCode.trim().toUpperCase(),
+    const orgId = req.user.orgId;
+    await db.addGroup(
+      normalized,
       times,
-      Array.isArray(agentIds) ? agentIds : undefined
+      await db.filterIdsInOrg("agents", Array.isArray(agentIds) ? agentIds : [], orgId),
+      await db.filterIdsInOrg("managers", Array.isArray(managerIds) ? managerIds : [], orgId),
+      orgId
     );
     emitUpdate();
     res.json({ success: true });
@@ -560,8 +911,70 @@ app.put("/api/groups/:code", resolveUser, requireAdmin, async (req, res) => {
   }
 });
 
+app.put("/api/groups/:code", resolveUser, async (req, res) => {
+  try {
+    const { newCode, times, agentIds, managerIds } = req.body;
+    if (!newCode || !Array.isArray(times) || times.length === 0) {
+      return res.status(400).json({ error: "Invalid group data" });
+    }
+    const code = req.params.code;
+
+    const orgId = req.user.orgId;
+    if (req.user.role === "admin") {
+      if (!(await db.groupInOrg(code, orgId))) {
+        return res.status(404).json({ error: "Group not found" });
+      }
+      const target = newCode.trim().toUpperCase();
+      if (target !== code.trim().toUpperCase() && (await db.getGroup(target))) {
+        return res.status(409).json({ error: "Group code already exists" });
+      }
+      await db.updateGroup(
+        code,
+        target,
+        times,
+        Array.isArray(agentIds) ? await db.filterIdsInOrg("agents", agentIds, orgId) : undefined,
+        Array.isArray(managerIds) ? await db.filterIdsInOrg("managers", managerIds, orgId) : undefined
+      );
+      emitUpdate();
+      return res.json({ success: true });
+    }
+
+    if (req.user.role === "manager") {
+      const canEdit = await db.managersCanEditGroups(orgId);
+      if (!canEdit) {
+        return res.status(403).json({ error: "Managers cannot edit groups" });
+      }
+      if (!(await db.managerCanAccessGroup(req.user.managerId, code))) {
+        return res.status(403).json({ error: "Forbidden" });
+      }
+      if (newCode.trim().toUpperCase() !== code.trim().toUpperCase()) {
+        return res.status(403).json({ error: "Managers cannot rename groups" });
+      }
+      if (managerIds !== undefined) {
+        return res.status(403).json({ error: "Managers cannot change manager assignments" });
+      }
+      await db.updateGroup(
+        code,
+        code.trim().toUpperCase(),
+        times,
+        Array.isArray(agentIds) ? await db.filterIdsInOrg("agents", agentIds, orgId) : undefined,
+        undefined
+      );
+      emitUpdate();
+      return res.json({ success: true });
+    }
+
+    return res.status(403).json({ error: "Forbidden" });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.delete("/api/groups/:code", resolveUser, requireAdmin, async (req, res) => {
   try {
+    if (!(await db.groupInOrg(req.params.code, req.user.orgId))) {
+      return res.status(404).json({ error: "Group not found" });
+    }
     await db.deleteGroup(req.params.code);
     emitUpdate();
     res.json({ success: true });
@@ -574,34 +987,15 @@ app.delete("/api/groups/:code", resolveUser, requireAdmin, async (req, res) => {
 app.get("/api/dashboard/sessions", resolveUser, async (req, res) => {
   try {
     const date = req.query.date || today();
-    const sessions =
-      req.user.role === "admin"
-        ? await db.getSessions(date)
-        : await db.getSessionsForAgent(req.user.agentId, date);
+    const sessions = await sessionsForUser(req.user, date);
+    const groups = await groupsForUser(req.user);
 
-    const groups =
-      req.user.role === "admin"
-        ? await db.getGroups()
-        : await db.getGroupsForAgent(req.user.agentId);
-    const groupMap = {};
-    groups.forEach((g) => (groupMap[g.code] = g));
-
-    const result = groups.map((g) => {
-      const todaySession = sessions.find((s) => s.group_code === g.code);
-      return {
-        group_code: g.code,
-        times: g.times,
-        agent_ids: g.agent_ids || [],
-        status: todaySession ? todaySession.status : "idle",
-        session_id: todaySession ? todaySession.id : null,
-        slot: todaySession ? todaySession.slot : null,
-        message_count: todaySession ? todaySession.message_count : 0,
-        excel_path: todaySession ? todaySession.excel_path : null,
-        owner_phone: todaySession ? todaySession.owner_phone : null,
-        created_at: todaySession ? todaySession.created_at : null,
-        ended_at: todaySession ? todaySession.ended_at : null,
-      };
-    });
+    const byGroup = {};
+    for (const s of sessions) {
+      if (!byGroup[s.group_code]) byGroup[s.group_code] = [];
+      byGroup[s.group_code].push(s);
+    }
+    const result = groups.map((g) => buildDashboardGroupRow(g, byGroup[g.code] || []));
 
     res.json(result);
   } catch (err) {
@@ -619,12 +1013,7 @@ app.get("/api/dashboard/groups/:code/slot-detail", resolveUser, async (req, res)
     const date = req.query.date || today();
     const group = await db.getGroup(code);
     if (!group) return res.status(404).json({ error: "Group not found" });
-    if (
-      req.user.role === "agent" &&
-      !(await db.agentCanAccessGroup(req.user.agentId, code))
-    ) {
-      return res.status(403).json({ error: "Forbidden" });
-    }
+    if (!(await assertGroupAccess(req, res, code))) return;
     const sessions = await db.getSessionsForGroupAndDate(code, date);
     const bySlot = {};
     for (const s of sessions) {
@@ -667,12 +1056,7 @@ app.get("/api/dashboard/sessions/:id", resolveUser, async (req, res) => {
   try {
     const session = await db.getSessionById(req.params.id);
     if (!session) return res.status(404).json({ error: "Session not found" });
-    if (
-      req.user.role === "agent" &&
-      !(await db.agentCanAccessGroup(req.user.agentId, session.group_code))
-    ) {
-      return res.status(403).json({ error: "Forbidden" });
-    }
+    if (!(await assertGroupAccess(req, res, session.group_code))) return;
     const messages = await db.getMessages(session.id);
     res.json({ ...session, messages });
   } catch (err) {
@@ -683,7 +1067,7 @@ app.get("/api/dashboard/sessions/:id", resolveUser, async (req, res) => {
 app.post(
   "/api/sessions/:id/bill",
   resolveUser,
-  requireAdmin,
+  requireAdminOrManagerBillAccess,
   (req, res, next) => {
     billImageUpload.single("bill")(req, res, (err) => {
       if (err) {
@@ -702,7 +1086,7 @@ app.post(
         } catch {}
         return res.status(400).json({ error: "Invalid session" });
       }
-      const session = await db.getSessionById(sessionId);
+      const session = req.billSession || (await db.getSessionById(sessionId));
       if (!session) {
         try {
           fs.unlinkSync(req.file.path);
@@ -728,13 +1112,13 @@ app.post(
   }
 );
 
-app.delete("/api/sessions/:id/bill", resolveUser, requireAdmin, async (req, res) => {
+app.delete("/api/sessions/:id/bill", resolveUser, requireAdminOrManagerBillAccess, async (req, res) => {
   try {
     const sessionId = Number(req.params.id);
     if (!Number.isFinite(sessionId)) {
       return res.status(400).json({ error: "Invalid session" });
     }
-    const session = await db.getSessionById(sessionId);
+    const session = req.billSession || (await db.getSessionById(sessionId));
     if (!session) return res.status(404).json({ error: "Session not found" });
     const oldPath = await db.clearSessionBillImage(sessionId);
     if (oldPath && fs.existsSync(oldPath)) {
@@ -780,30 +1164,55 @@ app.get("/api/sessions/:id/bill/file", resolveUser, async (req, res) => {
   }
 });
 
+app.get("/api/dashboard/groups/:code/stats", resolveUser, async (req, res) => {
+  try {
+    const code = String(req.params.code || "")
+      .trim()
+      .toUpperCase();
+    if (!code) return res.status(400).json({ error: "Invalid group code" });
+    const group = await db.getGroup(code);
+    if (!group) return res.status(404).json({ error: "Group not found" });
+    if (!(await assertGroupAccess(req, res, code))) return;
+    const date = req.query.date || today();
+    const stats = await db.getGroupStats(code, date);
+    res.json({ ...stats, times: group.times || [] });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get("/api/dashboard/stats", resolveUser, async (req, res) => {
   try {
-    const stats =
-      req.user.role === "admin"
-        ? await db.getDashboardStats(today())
-        : await db.getDashboardStatsForAgent(req.user.agentId, today());
+    const stats = await statsForUser(req.user, today());
     res.json(stats);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.get("/api/download/:sessionId", resolveUser, async (req, res) => {
+app.get("/api/dashboard/analytics", resolveUser, async (req, res) => {
+  try {
+    const days = Number(req.query.days) || 7;
+    const date = req.query.date || today();
+    const scope = scopeOptsForUser(req.user);
+    const [mix, byGroup, series] = await Promise.all([
+      db.getTodayStatusMix(scope),
+      db.getMessagesByGroup(date, scope),
+      db.getDashboardSeries(days, scope),
+    ]);
+    res.json({ mix, byGroup, series, date });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/download/:sessionId", resolveUser, denyAgentExcel, async (req, res) => {
   try {
     const session = await db.getSessionById(req.params.sessionId);
     if (!session || !session.excel_path || !fs.existsSync(session.excel_path)) {
       return res.status(404).json({ error: "File not found" });
     }
-    if (
-      req.user.role === "agent" &&
-      !(await db.agentCanAccessGroup(req.user.agentId, session.group_code))
-    ) {
-      return res.status(403).json({ error: "Forbidden" });
-    }
+    if (!(await assertGroupAccess(req, res, session.group_code))) return;
     res.download(session.excel_path);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -811,16 +1220,11 @@ app.get("/api/download/:sessionId", resolveUser, async (req, res) => {
 });
 
 // ---------------- REPORT: GROUP SESSIONS ----------------
-app.get("/api/report/group/:code", resolveUser, async (req, res) => {
+app.get("/api/report/group/:code", resolveUser, denyAgentExcel, async (req, res) => {
   try {
     const group = await db.getGroup(req.params.code);
     if (!group) return res.status(404).json({ error: "Group not found" });
-    if (
-      req.user.role === "agent" &&
-      !(await db.agentCanAccessGroup(req.user.agentId, req.params.code))
-    ) {
-      return res.status(403).json({ error: "Forbidden" });
-    }
+    if (!(await assertGroupAccess(req, res, req.params.code))) return;
 
     const sessions = await db.getSessionsByGroup(req.params.code);
 
@@ -856,14 +1260,11 @@ app.get("/api/report/group/:code", resolveUser, async (req, res) => {
 });
 
 // ---------------- REPORT: MASTER DATE REPORT ----------------
-app.get("/api/report/date/:date", resolveUser, async (req, res) => {
+app.get("/api/report/date/:date", resolveUser, denyAgentExcel, async (req, res) => {
   try {
     const date = req.params.date;
-    const sessions = await db.getSessionsByDate(date);
-    const groups =
-      req.user.role === "admin"
-        ? await db.getGroups()
-        : await db.getGroupsForAgent(req.user.agentId);
+    const sessions = await db.getSessionsByDate(date, req.user.orgId);
+    const groups = await groupsForUser(req.user);
 
     // Build a map of sessions by group
     const sessionMap = {};
@@ -872,32 +1273,30 @@ app.get("/api/report/date/:date", resolveUser, async (req, res) => {
       sessionMap[s.group_code].push(s);
     });
 
-    // Build master report: include ALL groups (even idle ones)
-    const data = groups.map((g) => {
-      const groupSessions = sessionMap[g.code] || [];
-      if (groupSessions.length === 0) {
+    // One Excel row per session (idle groups still get one idle row)
+    const data = flattenMasterReportRows(groups, sessionMap).map((row) => {
+      const s = row.session;
+      if (!s) {
         return {
-          "Group Code": g.code,
-          "Time Slots": g.times.join(", "),
+          "Group Code": row.group_code,
+          "Time Slots": Array.isArray(row.times) ? row.times.join(", ") : row.times,
           "Session ID": "-",
-          "Slot": "-",
-          "Status": "idle",
-          "Messages": 0,
+          Slot: "-",
+          Status: "idle",
+          Messages: 0,
           "Owner Phone": "-",
           "Created At": "-",
           "Ended At": "-",
           "Excel Available": "No",
         };
       }
-      // For groups with multiple sessions on same date, list first one (or we could list all)
-      const s = groupSessions[0];
       return {
-        "Group Code": g.code,
-        "Time Slots": g.times.join(", "),
+        "Group Code": row.group_code,
+        "Time Slots": Array.isArray(row.times) ? row.times.join(", ") : row.times,
         "Session ID": s.id,
-        "Slot": s.slot,
-        "Status": s.status.replace("_", " "),
-        "Messages": s.message_count,
+        Slot: s.slot,
+        Status: String(s.status || "").replace("_", " "),
+        Messages: s.message_count,
         "Owner Phone": s.owner_phone,
         "Created At": s.created_at ? new Date(s.created_at).toLocaleString() : "-",
         "Ended At": s.ended_at ? new Date(s.ended_at).toLocaleString() : "-",
@@ -924,10 +1323,7 @@ app.get("/api/report/date/:date", resolveUser, async (req, res) => {
 app.get("/api/sessions/raw", resolveUser, async (req, res) => {
   try {
     const date = req.query.date || today();
-    const sessions =
-      req.user.role === "admin"
-        ? await db.getSessions(date)
-        : await db.getSessionsForAgent(req.user.agentId, date);
+    const sessions = await sessionsForUser(req.user, date);
     res.json(sessions);
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -935,31 +1331,27 @@ app.get("/api/sessions/raw", resolveUser, async (req, res) => {
 });
 
 // ---------------- API: SETTINGS ----------------
+function unlinkQuietly(filePath) {
+  if (!filePath) return;
+  try {
+    if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+  } catch {}
+}
+
 app.post("/api/settings/reset", resolveUser, requireAdmin, async (req, res) => {
   try {
-    // Delete all exported Excel files
-    ensureExportsDir();
-    const exportsDir = EXPORTS_DIR;
-    const files = fs.existsSync(exportsDir) ? fs.readdirSync(exportsDir) : [];
-    for (const file of files) {
-      if (file.endsWith(".xlsx") || file.endsWith(".xlsm")) {
-        fs.unlinkSync(path.join(exportsDir, file));
-      }
+    const orgId = req.user.orgId;
+    const sessionFiles = await db.getOrgSessionFiles(orgId);
+    for (const s of sessionFiles) {
+      unlinkQuietly(s.bill_image_path);
+      unlinkQuietly(s.excel_path);
     }
 
-    ensureBillsDir();
-    const billFiles = fs.existsSync(BILLS_DIR) ? fs.readdirSync(BILLS_DIR) : [];
-    for (const file of billFiles) {
-      try {
-        fs.unlinkSync(path.join(BILLS_DIR, file));
-      } catch {}
+    await db.resetOrgData(orgId);
+
+    if (!req.user.impersonating && req.user.tenantAdminId) {
+      await db.updateTenantAdmin(req.user.tenantAdminId, { sessionToken: null });
     }
-
-    // Reset database
-    await db.resetDatabase();
-
-    // Re-insert default admin password
-    await db.setSetting("admin_password", process.env.ADMIN_PASSWORD || "admin123");
 
     emitUpdate();
     res.json({ success: true, message: "Application reset successfully" });
@@ -968,12 +1360,62 @@ app.post("/api/settings/reset", resolveUser, requireAdmin, async (req, res) => {
   }
 });
 
-app.post("/api/settings/password", resolveUser, requireAdmin, async (req, res) => {
+async function tenantAdminForRequest(req) {
+  if (req.user.tenantAdminId) {
+    const admin = await db.getTenantAdminBySessionToken(
+      String(req.headers["x-auth-token"] || req.query.token || "")
+    );
+    if (admin) return admin;
+  }
+  return db.getPrimaryTenantAdmin(req.user.orgId);
+}
+
+app.get("/api/settings/identity", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const admin = await tenantAdminForRequest(req);
+    res.json({
+      username: admin?.username || "",
+      phone: canonicalPhone(admin?.phone || "") || "",
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/settings/identity", resolveUser, requireAdmin, denyImpersonation, async (req, res) => {
+  try {
+    const username = normalizeUsername(req.body?.username);
+    const phoneRaw = String(req.body?.phone || "").trim();
+    const phone = phoneRaw ? canonicalPhone(phoneRaw) : "";
+    if (!isValidUsername(username)) {
+      return res.status(400).json({ error: "Username must be 3-32 letters, numbers, dot or underscore" });
+    }
+    if (await db.getAgentByUsername(username)) {
+      return res.status(400).json({ error: "Username already used by an agent" });
+    }
+    if (await db.getManagerByUsername(username)) {
+      return res.status(400).json({ error: "Username already used by a manager" });
+    }
+    const other = await db.getTenantAdminByUsername(username);
+    if (other && other.id !== req.user.tenantAdminId) {
+      return res.status(400).json({ error: "Username already exists" });
+    }
+    if (phoneRaw && (!phone || phone.length < 10)) {
+      return res.status(400).json({ error: "Enter a valid phone number, or leave it blank" });
+    }
+    await db.updateTenantAdmin(req.user.tenantAdminId, { username, phone });
+    res.json({ success: true, username, phone });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/settings/password", resolveUser, requireAdmin, denyImpersonation, async (req, res) => {
   try {
     const { currentPassword, newPassword } = req.body;
-    const adminPassword = await db.getSetting("admin_password");
+    const admin = await tenantAdminForRequest(req);
 
-    if (currentPassword !== adminPassword) {
+    if (!admin || !verifyPassword(currentPassword, admin.password_hash)) {
       return res.status(400).json({ error: "Current password is incorrect" });
     }
 
@@ -981,18 +1423,110 @@ app.post("/api/settings/password", resolveUser, requireAdmin, async (req, res) =
       return res.status(400).json({ error: "New password must be at least 4 characters" });
     }
 
-    await db.setSetting("admin_password", newPassword);
-    res.json({ success: true, token: newPassword });
+    const sessionToken = createSessionToken();
+    await db.updateTenantAdmin(admin.id, {
+      passwordHash: hashPassword(newPassword),
+      sessionToken,
+    });
+    res.json({ success: true, token: sessionToken });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/org/plan", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const org = await db.getOrganization(req.user.orgId);
+    const usage = await db.getOrgUsage(req.user.orgId);
+    const limit = org?.message_limit ?? null;
+    res.json({
+      org: { id: org.id, name: org.name, status: org.status },
+      plan: org.plan_id
+        ? {
+            id: org.plan_id,
+            name: org.plan_name,
+            price_monthly: Number(org.price_monthly),
+            currency: org.currency,
+            message_limit: org.message_limit,
+            max_groups: org.max_groups,
+            max_agents: org.max_agents,
+          }
+        : null,
+      usage,
+      over_limit: limit != null && usage.messages_month > limit,
+      near_limit: limit != null && usage.messages_month >= limit * 0.8,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/settings/permissions", resolveUser, async (req, res) => {
+  try {
+    const managersCanEdit = await db.managersCanEditGroups(req.user.orgId);
+    res.json({
+      managers_can_edit_groups: managersCanEdit,
+      matrix: {
+        excel_status: { admin: true, manager: true, agent: true },
+        excel_download: { admin: true, manager: true, agent: false },
+        bill_view_download: { admin: true, manager: true, agent: true },
+        bill_upload: { admin: true, manager: true, agent: false },
+        edit_groups: { admin: true, manager: managersCanEdit, agent: false },
+        manage_staff: { admin: true, manager: false, agent: false },
+      },
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/settings/permissions", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const enabled = Boolean(req.body?.managers_can_edit_groups);
+    await db.setManagersCanEditGroups(req.user.orgId, enabled);
+    res.json({ success: true, managers_can_edit_groups: enabled });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
 // ---------------- API: AGENTS (admin) ----------------
-app.get("/api/agents", resolveUser, requireAdmin, async (req, res) => {
+app.get("/api/agents", resolveUser, async (req, res) => {
   try {
-    const agents = await db.listAgents();
+    if (req.user.role !== "admin" && req.user.role !== "manager") {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+    const agents = await db.listAgents(req.user.orgId);
     res.json(agents);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/agents/:id", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) return res.status(400).json({ error: "Invalid agent id" });
+    const agent = await db.getAgentById(id);
+    if (!agent || agent.org_id !== req.user.orgId) {
+      return res.status(404).json({ error: "Agent not found" });
+    }
+    const date = req.query.date || today();
+    const groups = await db.getGroupsForAgent(id);
+    const summary = await db.getDashboardStatsForAgent(id, date);
+    const groupDetails = [];
+    for (const g of groups) {
+      const stats = await db.getGroupStats(g.code, date);
+      groupDetails.push({
+        code: g.code,
+        times: g.times || [],
+        totalSessions: stats.totalSessions,
+        activeSessions: stats.activeSessions,
+        excelReady: stats.excelReady,
+        totalMessages: stats.totalMessages,
+      });
+    }
+    res.json({ agent, date, summary, groups: groupDetails });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1000,17 +1534,42 @@ app.get("/api/agents", resolveUser, requireAdmin, async (req, res) => {
 
 app.post("/api/agents", resolveUser, requireAdmin, async (req, res) => {
   try {
-    const { phone, password } = req.body || {};
-    const digits = normalizePhoneDigits(phone);
+    const { phone, password, username } = req.body || {};
+    const digits = canonicalPhone(phone) || normalizePhoneDigits(phone);
+    const user = normalizeUsername(username);
     if (!digits || !password || password.length < 4) {
       return res.status(400).json({ error: "Phone and password (min 4 chars) required" });
     }
+    if (!user) {
+      return res.status(400).json({ error: "Username is required" });
+    }
+    if (!isValidUsername(user)) {
+      return res.status(400).json({ error: "Username must be 3-32 letters, numbers, dot or underscore" });
+    }
+    if (await db.getTenantAdminByUsername(user)) {
+      return res.status(400).json({ error: "Username already used by admin" });
+    }
+    const existing = await db.getAgentByPhoneDigits(digits);
+    if (existing) {
+      return res.status(400).json({ error: "Agent phone already exists" });
+    }
+    const existingUser = await db.getAgentByUsername(user);
+    if (existingUser) {
+      return res.status(400).json({ error: "Username already exists" });
+    }
+    if (await db.getManagerByUsername(user)) {
+      return res.status(400).json({ error: "Username already used by a manager" });
+    }
     const hash = bcrypt.hashSync(password, 10);
-    const row = await db.createAgent(digits, hash);
+    const row = await db.createAgent(digits, hash, user, req.user.orgId);
     emitUpdate();
     res.json({ success: true, agent: row });
   } catch (err) {
     if (String(err.message).includes("unique") || err.code === "23505") {
+      const detail = String(err.constraint || err.message || "");
+      if (detail.includes("username")) {
+        return res.status(400).json({ error: "Username already exists" });
+      }
       return res.status(400).json({ error: "Agent phone already exists" });
     }
     res.status(500).json({ error: err.message });
@@ -1019,7 +1578,11 @@ app.post("/api/agents", resolveUser, requireAdmin, async (req, res) => {
 
 app.delete("/api/agents/:id", resolveUser, requireAdmin, async (req, res) => {
   try {
-    await db.deleteAgent(Number(req.params.id));
+    const agent = await db.getAgentById(Number(req.params.id));
+    if (!agent || agent.org_id !== req.user.orgId) {
+      return res.status(404).json({ error: "Agent not found" });
+    }
+    await db.deleteAgent(agent.id);
     emitUpdate();
     res.json({ success: true });
   } catch (err) {
@@ -1035,7 +1598,9 @@ app.post("/api/agents/:id/reset-password", resolveUser, requireAdmin, async (req
     }
     const id = Number(req.params.id);
     const agent = await db.getAgentById(id);
-    if (!agent) return res.status(404).json({ error: "Agent not found" });
+    if (!agent || agent.org_id !== req.user.orgId) {
+      return res.status(404).json({ error: "Agent not found" });
+    }
     const hash = bcrypt.hashSync(newPassword, 10);
     await db.updateAgentPassword(id, hash);
     res.json({ success: true });
@@ -1063,6 +1628,456 @@ app.post("/api/agent/change-password", resolveUser, requireAgent, async (req, re
     res.status(500).json({ error: err.message });
   }
 });
+
+// ---------------- API: MANAGERS (admin) ----------------
+app.get("/api/managers", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const managers = await db.listManagers(req.user.orgId);
+    res.json(managers);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/managers/:id", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (!Number.isFinite(id)) return res.status(400).json({ error: "Invalid manager id" });
+    const manager = await db.getManagerById(id);
+    if (!manager || manager.org_id !== req.user.orgId) {
+      return res.status(404).json({ error: "Manager not found" });
+    }
+    const date = req.query.date || today();
+    const groups = await db.getGroupsForManager(id);
+    const summary = await db.getDashboardStatsForManager(id, date);
+    const groupDetails = [];
+    for (const g of groups) {
+      const stats = await db.getGroupStats(g.code, date);
+      groupDetails.push({
+        code: g.code,
+        times: g.times || [],
+        totalSessions: stats.totalSessions,
+        activeSessions: stats.activeSessions,
+        excelReady: stats.excelReady,
+        totalMessages: stats.totalMessages,
+      });
+    }
+    res.json({ manager, date, summary, groups: groupDetails });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/managers", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const { phone, password, username } = req.body || {};
+    const digits = canonicalPhone(phone) || normalizePhoneDigits(phone);
+    const user = normalizeUsername(username);
+    if (!digits || !password || password.length < 4) {
+      return res.status(400).json({ error: "Phone and password (min 4 chars) required" });
+    }
+    if (!user) {
+      return res.status(400).json({ error: "Username is required" });
+    }
+    if (!isValidUsername(user)) {
+      return res.status(400).json({ error: "Username must be 3-32 letters, numbers, dot or underscore" });
+    }
+    if (await db.getTenantAdminByUsername(user)) {
+      return res.status(400).json({ error: "Username already used by admin" });
+    }
+    if (await db.getAgentByUsername(user)) {
+      return res.status(400).json({ error: "Username already used by an agent" });
+    }
+    const existing = await db.getManagerByPhoneDigits(digits);
+    if (existing) {
+      return res.status(400).json({ error: "Manager phone already exists" });
+    }
+    const existingUser = await db.getManagerByUsername(user);
+    if (existingUser) {
+      return res.status(400).json({ error: "Username already exists" });
+    }
+    const hash = bcrypt.hashSync(password, 10);
+    const row = await db.createManager(digits, hash, user, req.user.orgId);
+    emitUpdate();
+    res.json({ success: true, manager: row });
+  } catch (err) {
+    if (String(err.message).includes("unique") || err.code === "23505") {
+      const detail = String(err.constraint || err.message || "");
+      if (detail.includes("username")) {
+        return res.status(400).json({ error: "Username already exists" });
+      }
+      return res.status(400).json({ error: "Manager phone already exists" });
+    }
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete("/api/managers/:id", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const manager = await db.getManagerById(Number(req.params.id));
+    if (!manager || manager.org_id !== req.user.orgId) {
+      return res.status(404).json({ error: "Manager not found" });
+    }
+    await db.deleteManager(manager.id);
+    emitUpdate();
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/managers/:id/reset-password", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const { newPassword } = req.body || {};
+    if (!newPassword || newPassword.length < 4) {
+      return res.status(400).json({ error: "New password must be at least 4 characters" });
+    }
+    const id = Number(req.params.id);
+    const manager = await db.getManagerById(id);
+    if (!manager || manager.org_id !== req.user.orgId) {
+      return res.status(404).json({ error: "Manager not found" });
+    }
+    const hash = bcrypt.hashSync(newPassword, 10);
+    await db.updateManagerPassword(id, hash);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/manager/change-password", resolveUser, requireManager, async (req, res) => {
+  try {
+    const { currentPassword, newPassword } = req.body || {};
+    if (!currentPassword || !newPassword || newPassword.length < 4) {
+      return res.status(400).json({ error: "Invalid input" });
+    }
+    const full = await db.getManagerWithHash(req.user.managerId);
+    if (!bcrypt.compareSync(currentPassword, full.password_hash)) {
+      return res.status(400).json({ error: "Current password is incorrect" });
+    }
+    const hash = bcrypt.hashSync(newPassword, 10);
+    await db.updateManagerPassword(req.user.managerId, hash);
+    const sessionToken = crypto.randomBytes(32).toString("hex");
+    await db.setManagerSessionToken(req.user.managerId, sessionToken);
+    res.json({ success: true, token: sessionToken });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------------- PUBLIC: PLANS ----------------
+app.get("/api/plans", async (req, res) => {
+  try {
+    const plans = await db.listPlans({ publicOnly: true });
+    res.json(
+      plans.map((p) => ({
+        id: p.id,
+        name: p.name,
+        price_monthly: p.price_monthly,
+        currency: p.currency,
+        message_limit: p.message_limit,
+        max_groups: p.max_groups,
+        max_agents: p.max_agents,
+        features: p.features,
+      }))
+    );
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------------- SUPER ADMIN ----------------
+async function requireSuperAdmin(req, res, next) {
+  const token = String(req.headers["x-superadmin-token"] || "");
+  if (!token) return res.status(401).json({ error: "Unauthorized" });
+  const sa = await db.getSuperAdminBySessionToken(token);
+  if (!sa) return res.status(401).json({ error: "Unauthorized" });
+  req.superAdmin = sa;
+  next();
+}
+
+function slugify(value) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 60);
+}
+
+function nullableInt(value) {
+  if (value === null || value === undefined || value === "") return null;
+  const n = Number(value);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : null;
+}
+
+function planPayload(body = {}) {
+  const out = {};
+  if (body.name !== undefined) out.name = String(body.name).trim().slice(0, 80);
+  if (body.price_monthly !== undefined) out.price_monthly = Math.max(0, Number(body.price_monthly) || 0);
+  if (body.currency !== undefined) out.currency = String(body.currency || "INR").toUpperCase().slice(0, 8);
+  for (const k of ["message_limit", "max_groups", "max_agents"]) {
+    if (body[k] !== undefined) out[k] = nullableInt(body[k]);
+  }
+  if (body.features !== undefined) {
+    out.features = Array.isArray(body.features)
+      ? body.features.map((f) => String(f).trim()).filter(Boolean).join("\n")
+      : String(body.features || "");
+  }
+  if (body.is_public !== undefined) out.is_public = Boolean(body.is_public);
+  if (body.active !== undefined) out.active = Boolean(body.active);
+  if (body.sort_order !== undefined) out.sort_order = Number(body.sort_order) || 0;
+  return out;
+}
+
+app.post("/api/superadmin/login", async (req, res) => {
+  try {
+    const { username, password } = req.body || {};
+    const sa = await db.getSuperAdminByUsername(username);
+    if (!sa || !verifyPassword(password, sa.password_hash)) {
+      return res.status(401).json({ error: "Invalid credentials" });
+    }
+    const token = createSessionToken();
+    await db.setSuperAdminSessionToken(sa.id, token);
+    res.json({ success: true, token, username: sa.username });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/superadmin/logout", requireSuperAdmin, async (req, res) => {
+  await db.setSuperAdminSessionToken(req.superAdmin.id, null);
+  res.json({ success: true });
+});
+
+app.get("/api/superadmin/me", requireSuperAdmin, (req, res) => {
+  res.json({ id: req.superAdmin.id, username: req.superAdmin.username });
+});
+
+app.post("/api/superadmin/password", requireSuperAdmin, async (req, res) => {
+  try {
+    const { currentPassword, newPassword, newUsername } = req.body || {};
+    const sa = await db.getSuperAdminWithHash(req.superAdmin.id);
+    if (!sa || !verifyPassword(currentPassword, sa.password_hash)) {
+      return res.status(400).json({ error: "Current password is incorrect" });
+    }
+    if (!newPassword || String(newPassword).length < 6) {
+      return res.status(400).json({ error: "New password must be at least 6 characters" });
+    }
+    let nextUsername = sa.username;
+    if (newUsername !== undefined && String(newUsername).trim() !== "") {
+      nextUsername = normalizeUsername(newUsername);
+      if (!isValidUsername(nextUsername)) {
+        return res
+          .status(400)
+          .json({ error: "Username must be 3-32 letters, numbers, dot or underscore" });
+      }
+      const other = await db.getSuperAdminByUsername(nextUsername);
+      if (other && other.id !== sa.id) {
+        return res.status(400).json({ error: "Username already exists" });
+      }
+    }
+    const token = createSessionToken();
+    await db.updateSuperAdminCredentials(sa.id, {
+      username: nextUsername,
+      passwordHash: hashPassword(String(newPassword)),
+      sessionToken: token,
+    });
+    res.json({ success: true, token, username: nextUsername });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/superadmin/overview", requireSuperAdmin, async (req, res) => {
+  try {
+    const [overview, orgs, series] = await Promise.all([
+      db.getPlatformOverview(),
+      db.listOrganizationsWithUsage(),
+      db.getDashboardSeries(Number(req.query.days) || 14, {}),
+    ]);
+    const overLimit = orgs.filter((o) => o.message_limit != null && o.messages_month > o.message_limit);
+    res.json({ overview, orgs, series, over_limit_count: overLimit.length });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/superadmin/orgs", requireSuperAdmin, async (req, res) => {
+  try {
+    res.json(await db.listOrganizationsWithUsage());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/superadmin/orgs", requireSuperAdmin, async (req, res) => {
+  try {
+    const name = String(req.body?.name || "").trim();
+    const adminUsername = normalizeUsername(req.body?.adminUsername);
+    const adminPassword = String(req.body?.adminPassword || "");
+    const adminPhoneRaw = String(req.body?.adminPhone || "").trim();
+    const planId = nullableInt(req.body?.planId);
+    if (!name) return res.status(400).json({ error: "Organization name is required" });
+    if (!isValidUsername(adminUsername)) {
+      return res.status(400).json({ error: "Admin username must be 3-32 letters, numbers, dot or underscore" });
+    }
+    if (adminPassword.length < 4) {
+      return res.status(400).json({ error: "Admin password must be at least 4 characters" });
+    }
+    if (await usernameTaken(adminUsername)) {
+      return res.status(400).json({ error: "Username already exists" });
+    }
+    if (planId != null && !(await db.getPlan(planId))) {
+      return res.status(400).json({ error: "Plan not found" });
+    }
+    let slug = slugify(req.body?.slug || name) || `org-${Date.now()}`;
+    const existing = await db.listOrganizationsWithUsage();
+    if (existing.some((o) => o.slug === slug)) slug = `${slug}-${Date.now().toString(36)}`;
+    const org = await db.createOrganization({ name, slug, planId });
+    const admin = await db.createTenantAdmin(
+      org.id,
+      adminUsername,
+      adminPhoneRaw ? canonicalPhone(adminPhoneRaw) : "",
+      hashPassword(adminPassword)
+    );
+    res.json({ success: true, org, admin });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.patch("/api/superadmin/orgs/:id", requireSuperAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const org = await db.getOrganization(id);
+    if (!org) return res.status(404).json({ error: "Organization not found" });
+    const patch = {};
+    if (req.body?.name !== undefined) {
+      const name = String(req.body.name).trim();
+      if (!name) return res.status(400).json({ error: "Name cannot be empty" });
+      patch.name = name;
+    }
+    if (req.body?.status !== undefined) {
+      if (!["active", "disabled"].includes(req.body.status)) {
+        return res.status(400).json({ error: "Invalid status" });
+      }
+      patch.status = req.body.status;
+    }
+    if (req.body?.planId !== undefined) {
+      const planId = nullableInt(req.body.planId);
+      if (planId != null && !(await db.getPlan(planId))) {
+        return res.status(400).json({ error: "Plan not found" });
+      }
+      patch.planId = planId;
+    }
+    const updated = await db.updateOrganization(id, patch);
+    if (req.body?.adminPassword) {
+      const pw = String(req.body.adminPassword);
+      if (pw.length < 4) return res.status(400).json({ error: "Admin password must be at least 4 characters" });
+      const admin = await db.getPrimaryTenantAdmin(id);
+      if (admin) {
+        await db.updateTenantAdmin(admin.id, { passwordHash: hashPassword(pw), sessionToken: null });
+      }
+    }
+    emitUpdate();
+    res.json({ success: true, org: updated });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete("/api/superadmin/orgs/:id", requireSuperAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    if (id === db.DEFAULT_ORG_ID) {
+      return res.status(400).json({ error: "The default organization cannot be deleted" });
+    }
+    const org = await db.getOrganization(id);
+    if (!org) return res.status(404).json({ error: "Organization not found" });
+    for (const s of await db.getOrgSessionFiles(id)) {
+      unlinkQuietly(s.bill_image_path);
+      unlinkQuietly(s.excel_path);
+    }
+    await db.deleteOrganization(id);
+    emitUpdate();
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/superadmin/orgs/:id/impersonate", requireSuperAdmin, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+    const org = await db.getOrganization(id);
+    if (!org) return res.status(404).json({ error: "Organization not found" });
+    const token = createSessionToken();
+    await db.createImpersonationToken(token, id, req.superAdmin.id, 120);
+    res.json({ success: true, token, orgId: id, orgName: org.name, role: "admin" });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/impersonation/exit", resolveUser, async (req, res) => {
+  if (req.user.impersonating) {
+    await db.deleteImpersonationToken(String(req.headers["x-auth-token"] || req.query.token || ""));
+  }
+  res.json({ success: true });
+});
+
+app.get("/api/superadmin/plans", requireSuperAdmin, async (req, res) => {
+  try {
+    res.json(await db.listPlans());
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.post("/api/superadmin/plans", requireSuperAdmin, async (req, res) => {
+  try {
+    const data = planPayload(req.body);
+    if (!data.name) return res.status(400).json({ error: "Plan name is required" });
+    res.json({ success: true, plan: await db.createPlan(data) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put("/api/superadmin/plans/:id", requireSuperAdmin, async (req, res) => {
+  try {
+    const data = planPayload(req.body);
+    if (data.name === "") return res.status(400).json({ error: "Plan name is required" });
+    const plan = await db.updatePlan(Number(req.params.id), data);
+    if (!plan) return res.status(404).json({ error: "Plan not found" });
+    res.json({ success: true, plan });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete("/api/superadmin/plans/:id", requireSuperAdmin, async (req, res) => {
+  try {
+    await db.deletePlan(Number(req.params.id));
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+if (process.env.WHATSAPP_STUB === "1") {
+  app.get("/api/test/whatsapp-outbox", (req, res) => {
+    res.json(whatsappOutbox);
+  });
+  app.post("/api/test/whatsapp-outbox/clear", (req, res) => {
+    whatsappOutbox.length = 0;
+    res.json({ success: true });
+  });
+  app.post("/api/test/forget-user-state", (req, res) => {
+    for (const key of Object.keys(userState)) delete userState[key];
+    res.json({ success: true });
+  });
+}
 
 // ---------------- SOCKET.IO ----------------
 io.on("connection", (socket) => {

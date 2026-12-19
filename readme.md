@@ -1,24 +1,16 @@
-npm install express axios dotenv xlsx cors
+# KL Bot
 
-how to find and kill a running port
-Step 1: Find which process is using port 3000
+This folder is the running app.
 
-Run:
+Simple guide and problem list: `../README.md`
 
-netstat -ano | findstr :3000
+Start locally:
 
-You’ll see something like:
+```powershell
+docker start kl-dashboard-pg
+npm run dev
+```
 
-TCP    0.0.0.0:3000    0.0.0.0:0    LISTENING    12345
+Open http://localhost:3000/login.html
 
-The last number (12345) is the PID.
-
-Step 2: Kill that process
-
-Run:
-
-taskkill /PID 12345 /F
-
-Replace 12345 with your actual PID.
-s
-/F means force kill.
+Do not push to live unless asked.

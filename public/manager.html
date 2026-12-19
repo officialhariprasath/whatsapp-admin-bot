@@ -1,0 +1,238 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="theme-color" content="#EEF2F8">
+  <title>Manager · BillMaster.AI</title>
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
+  <script src="/theme.js"></script>
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
+</head>
+<body>
+  <div id="appSplash" class="app-splash" aria-live="polite" aria-busy="true">
+    <div class="app-splash-inner">
+      <div class="app-splash-logo">
+        <img src="/logo.svg" alt="" width="64" height="64">
+        <span class="app-splash-ring" aria-hidden="true"></span>
+      </div>
+      <p class="app-splash-brand">BillMaster.AI</p>
+      <p class="app-splash-sub">Loading manager workspace…</p>
+    </div>
+  </div>
+  <div class="sidebar-overlay" onclick="closeSidebar()"></div>
+  <div class="app">
+    <aside class="sidebar" id="sidebar">
+      <div class="brand">
+        <img class="brand-logo" src="/logo.svg" alt="" width="40" height="40">
+        <span>BillMaster.AI</span>
+      </div>
+      <nav>
+        <a href="#" id="navDashboard" data-tab="dashboard" class="active" onclick="switchTab('dashboard', this); closeSidebar();"><i class="fa-solid fa-gauge"></i> Dashboard</a>
+        <a href="#" data-tab="groups" onclick="switchTab('groups', this); closeSidebar();"><i class="fa-solid fa-layer-group"></i> My Groups</a>
+        <a href="#" data-tab="sessions" onclick="switchTab('sessions', this); closeSidebar();"><i class="fa-solid fa-clock-rotate-left"></i> Sessions</a>
+        <a href="#" data-tab="settings" onclick="switchTab('settings', this); closeSidebar();"><i class="fa-solid fa-gear"></i> Settings</a>
+      </nav>
+      <div class="sidebar-footer">
+        <button class="btn btn-danger btn-sm" onclick="logout()"><i class="fa-solid fa-right-from-bracket"></i> Logout</button>
+        <small id="managerWho"></small>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" class="mobile-menu-btn" onclick="toggleSidebar()" aria-label="Open menu">
+            <i class="fa-solid fa-bars"></i>
+          </button>
+          <div>
+            <h2 id="pageTitle">Dashboard</h2>
+            <span class="page-greeting" id="pageGreeting">Review Excel and upload bills</span>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle theme" title="Theme">
+            <i class="fa-solid fa-moon"></i>
+          </button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="refreshApp()" title="Reload app">
+            <i class="fa-solid fa-arrows-rotate"></i> <span class="btn-label">Refresh</span>
+          </button>
+          <span class="live-indicator"><span class="dot"></span> Live</span>
+        </div>
+      </header>
+
+      <div id="page-group-slots" class="app-subpage" hidden>
+        <div class="card group-slots-intro">
+          <div class="group-slots-toolbar-inner">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="closeGroupSlotsPage()">
+              <i class="fa-solid fa-arrow-left"></i> Back
+            </button>
+            <div class="group-slots-heading">
+              <h3 id="groupSlotPageTitle">Group · time slots</h3>
+              <label class="group-slot-date-label">
+                <span>Date</span>
+                <input type="date" id="groupSlotPageDate" onchange="reloadGroupSlotsPage()">
+              </label>
+            </div>
+          </div>
+          <p class="group-slots-sub">Download Excel when ready and upload the final bill image for each session.</p>
+        </div>
+        <div id="groupSlotCards" class="slot-card-grid"></div>
+      </div>
+
+      <div id="mainTabsBundle">
+      <section id="tab-dashboard" class="tab active">
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-icon bg-blue"><i class="fa-solid fa-users"></i></div>
+            <div class="stat-info"><h3 id="statGroups">0</h3><p>My Groups</p></div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon bg-green"><i class="fa-solid fa-bolt"></i></div>
+            <div class="stat-info"><h3 id="statActive">0</h3><p>Active Sessions</p></div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon bg-purple"><i class="fa-solid fa-file-excel"></i></div>
+            <div class="stat-info"><h3 id="statEnded">0</h3><p>Excel Ready Today</p></div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon bg-orange"><i class="fa-solid fa-message"></i></div>
+            <div class="stat-info"><h3 id="statMessages">0</h3><p>Messages Today</p></div>
+          </div>
+        </div>
+        <div class="analytics-grid">
+          <div class="card analytics-card">
+            <div class="card-header"><h3><i class="fa-solid fa-chart-pie"></i> Today’s session mix</h3></div>
+            <div class="card-body chart-wrap"><canvas id="chartStatusMix"></canvas></div>
+          </div>
+          <div class="card analytics-card">
+            <div class="card-header"><h3><i class="fa-solid fa-chart-column"></i> Messages by group</h3></div>
+            <div class="card-body chart-wrap"><canvas id="chartByGroup"></canvas></div>
+          </div>
+          <div class="card analytics-card">
+            <div class="card-header"><h3><i class="fa-solid fa-chart-line"></i> Last 7 days</h3></div>
+            <div class="card-body chart-wrap"><canvas id="chartSeries"></canvas></div>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-groups" class="tab">
+        <div class="page-toolbar">
+          <p class="page-toolbar-hint">Open a group to review Excel and upload bills.</p>
+        </div>
+        <div id="managerGroupsCards" class="entity-card-grid">
+          <p class="empty">Loading…</p>
+        </div>
+      </section>
+
+      <section id="tab-sessions" class="tab">
+        <div class="card">
+          <div class="card-header">
+            <h3>Your sessions</h3>
+            <input type="date" id="sessionDate" onchange="loadSessions()">
+          </div>
+          <div class="table-responsive">
+            <table class="data-table">
+              <thead>
+                <tr><th>ID</th><th>Group</th><th>Slot</th><th>Status</th><th>Messages</th><th>Excel</th></tr>
+              </thead>
+              <tbody id="sessionsTable"><tr><td colspan="6" class="empty">Loading...</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <section id="tab-settings" class="tab">
+        <nav class="settings-subnav" aria-label="Settings sections">
+          <button type="button" class="settings-subnav-btn active" onclick="switchSettingsPanel('account', this)">Account</button>
+          <button type="button" class="settings-subnav-btn" onclick="switchSettingsPanel('app', this)">App</button>
+        </nav>
+        <div class="settings-panel active" id="settings-panel-account">
+          <div class="card">
+            <div class="card-header"><h3>Change password</h3></div>
+            <div class="form-row password-form-row">
+              <div class="form-group">
+                <label>Current password</label>
+                <input type="password" id="managerCurrentPassword">
+              </div>
+              <div class="form-group">
+                <label>New password</label>
+                <input type="password" id="managerNewPassword">
+              </div>
+              <div class="form-group">
+                <label>Confirm</label>
+                <input type="password" id="managerConfirmPassword">
+              </div>
+              <div class="form-group form-actions">
+                <button type="button" class="btn btn-primary" onclick="changeManagerPassword()">Update</button>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="settings-panel" id="settings-panel-app">
+          <div class="card">
+            <div class="card-header"><h3>Permissions</h3></div>
+            <div class="card-body">
+              <p id="managerPermsHelp">You can download Excel and upload bills for assigned groups.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+      </div>
+    </main>
+  </div>
+
+  <div class="modal" id="editModal">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3>Edit Group</h3>
+        <button class="close-btn" onclick="closeEditModal()">&times;</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="editOldCode">
+        <div class="form-group">
+          <label>Group Code</label>
+          <input type="text" id="editCode" readonly>
+        </div>
+        <div class="form-group">
+          <label>Time Slots</label>
+          <div class="checkbox-group" id="editCheckboxes">
+            <label class="checkbox-label"><input type="checkbox" value="1PM"> 1PM</label>
+            <label class="checkbox-label"><input type="checkbox" value="3PM"> 3PM</label>
+            <label class="checkbox-label"><input type="checkbox" value="6PM"> 6PM</label>
+            <label class="checkbox-label"><input type="checkbox" value="8PM"> 8PM</label>
+          </div>
+        </div>
+        <div class="form-group">
+          <label>Assign agents</label>
+          <div id="editGroupAgentCheckboxes" class="checkbox-group wrap"></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-secondary" onclick="closeEditModal()">Cancel</button>
+        <button class="btn btn-primary" onclick="saveManagerEditGroup()">Save</button>
+      </div>
+    </div>
+  </div>
+
+  <input type="file" id="billImageUploadInput" accept="image/jpeg,image/png,image/gif,image/webp" hidden>
+  <div class="modal" id="billPreviewModal" aria-hidden="true" onclick="if(event.target===this)closeBillPreview()">
+    <div class="modal-content modal-content--bill" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <h3>Final bill</h3>
+        <button type="button" class="close-btn" onclick="closeBillPreview()" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body modal-body--bill">
+        <img id="billPreviewImg" alt="Bill preview">
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <script src="/manager.js"></script>
+</body>
+</html>

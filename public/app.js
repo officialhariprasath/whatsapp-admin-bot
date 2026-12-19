@@ -3,6 +3,7 @@ const socket = io();
 let dashboardData = [];
 let allGroupsData = [];
 let agentsData = [];
+let managersData = [];
 let currentSearch = "";
 let deferredInstallPrompt = null;
 let pwaUpdatePending = false;
@@ -12,6 +13,63 @@ let userRole = localStorage.getItem("userRole") || "";
 /** When set, group time-slots subpage is open for this group code. */
 let groupSlotDetailCode = null;
 let billUploadTargetSessionId = null;
+let selectedAgentId = null;
+let selectedManagerId = null;
+let currentTab = "dashboard";
+let chartStatusMix = null;
+let chartByGroup = null;
+let chartSeries = null;
+let isImpersonating = false;
+
+const PAGE_META = {
+  dashboard: { title: "Dashboard", greeting: "Overall analytics for today" },
+  mygroups: { title: "My groups", greeting: "Groups assigned to you" },
+  groups: { title: "Groups", greeting: "Open a group for time slots and sessions" },
+  agents: { title: "Agents", greeting: "Open an agent for assignments and stats" },
+  managers: { title: "Managers", greeting: "Open a manager for assignments and stats" },
+  sessions: { title: "Session History", greeting: "History and master reports" },
+  settings: { title: "Settings", greeting: "Account and app preferences" },
+};
+
+function canDownloadExcel() {
+  return userRole === "admin" || userRole === "manager";
+}
+
+function canUploadBill() {
+  return userRole === "admin" || userRole === "manager";
+}
+
+function setPageChrome(tabName, overrides = {}) {
+  currentTab = tabName || currentTab || "dashboard";
+  const meta = PAGE_META[currentTab] || PAGE_META.dashboard;
+  const title = overrides.title || meta.title;
+  const greeting = overrides.greeting != null ? overrides.greeting : meta.greeting;
+  const titleEl = document.getElementById("pageTitle");
+  const greetingEl = document.getElementById("pageGreeting");
+  if (titleEl) titleEl.textContent = title;
+  if (greetingEl) greetingEl.textContent = greeting;
+  document.title = `${title} · BillMaster.AI`;
+}
+
+function restoreActiveTabChrome() {
+  const active = document.querySelector("#mainTabsBundle .tab.active");
+  const id = active?.id?.replace(/^tab-/, "") || currentTab || "dashboard";
+  setPageChrome(id);
+}
+
+function goToTab(tabName) {
+  const link = document.querySelector(`.sidebar nav a[data-tab="${tabName}"]`);
+  if (link) switchTab(tabName, link);
+  else switchTab(tabName, document.getElementById("navDashboard"));
+}
+
+function hideAppSplash() {
+  const splash = document.getElementById("appSplash");
+  if (!splash) return;
+  splash.classList.add("is-done");
+  splash.setAttribute("aria-busy", "false");
+  setTimeout(() => splash.remove(), 420);
+}
 
 function escapeHtml(s) {
   return String(s ?? "")
@@ -32,11 +90,49 @@ function checkAuth() {
   if (!localStorage.getItem("authToken")) window.location.href = "/login.html";
 }
 
-function logout() {
+function clearTenantSession() {
   localStorage.removeItem("authToken");
   localStorage.removeItem("userRole");
   localStorage.removeItem("agentId");
+  localStorage.removeItem("managerId");
+  localStorage.removeItem("username");
+  localStorage.removeItem("impersonatingOrg");
+}
+
+function logout() {
+  if (localStorage.getItem("impersonatingOrg")) {
+    clearTenantSession();
+    window.location.href = "/superadmin";
+    return;
+  }
+  clearTenantSession();
   window.location.href = "/login.html";
+}
+
+async function exitImpersonation() {
+  await fetch("/api/impersonation/exit", { method: "POST", headers: getAuthHeaders() }).catch(() => {});
+  clearTenantSession();
+  window.location.href = "/superadmin";
+}
+
+function renderImpersonationBanner(orgName) {
+  if (document.getElementById("impersonationBanner")) return;
+  const bar = document.createElement("div");
+  bar.id = "impersonationBanner";
+  bar.className = "impersonation-banner";
+  bar.setAttribute("role", "status");
+  const label = document.createElement("span");
+  label.innerHTML = '<i class="fa-solid fa-eye"></i> Viewing ';
+  const strong = document.createElement("strong");
+  strong.textContent = orgName || "organization";
+  label.appendChild(strong);
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn btn-sm";
+  btn.innerHTML = '<i class="fa-solid fa-arrow-left"></i> Exit to Super Admin';
+  btn.addEventListener("click", exitImpersonation);
+  bar.append(label, btn);
+  document.body.prepend(bar);
 }
 
 function showToast(message, type = "success") {
@@ -62,12 +158,6 @@ function applyRoleUI() {
   document.querySelectorAll(".js-agent-only").forEach((el) => {
     el.style.display = isAdmin ? "none" : "";
   });
-  const dashboardGroupsTitle = document.getElementById("dashboardGroupsTitle");
-  if (dashboardGroupsTitle) {
-    dashboardGroupsTitle.textContent = isAdmin
-      ? "Group status overview"
-      : "Your assigned groups";
-  }
 }
 
 function switchTab(tabName, el) {
@@ -78,18 +168,90 @@ function switchTab(tabName, el) {
   }
   document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
   document.querySelectorAll(".sidebar nav a").forEach((a) => a.classList.remove("active"));
-  document.getElementById("tab-" + tabName).classList.add("active");
-  el.classList.add("active");
+  const tabEl = document.getElementById("tab-" + tabName);
+  if (tabEl) tabEl.classList.add("active");
+  if (el) el.classList.add("active");
+  else {
+    document.querySelector(`.sidebar nav a[data-tab="${tabName}"]`)?.classList.add("active");
+  }
   if (tabName === "mygroups" && userRole === "agent") loadMyGroups();
-  const titles = {
-    dashboard: "Dashboard",
-    mygroups: "My groups",
-    groups: "Groups",
-    sessions: "Session History",
-    settings: "Settings",
-  };
-  document.getElementById("pageTitle").textContent = titles[tabName] || "Dashboard";
+  if (tabName === "groups" && userRole === "admin") loadGroupsPage();
+  if (tabName === "agents" && userRole === "admin") loadAgentsPage();
+  if (tabName === "managers" && userRole === "admin") loadManagersPage();
+  if (tabName === "settings") loadPermissionsSettings();
+  if (tabName === "dashboard") loadDashboard();
+  setPageChrome(tabName);
   closeSidebar();
+}
+
+function switchSettingsPanel(panel, btn) {
+  document.querySelectorAll(".settings-panel").forEach((p) => p.classList.remove("active"));
+  document.querySelectorAll(".settings-subnav-btn").forEach((b) => b.classList.remove("active"));
+  const el = document.getElementById("settings-panel-" + panel);
+  if (el) el.classList.add("active");
+  if (btn) btn.classList.add("active");
+  if (panel === "roles") loadPermissionsSettings();
+  if (panel === "plan") loadPlanUsage();
+}
+
+async function warnIfNearPlanLimit() {
+  try {
+    const res = await fetch("/api/org/plan", { headers: getAuthHeaders() });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (data.over_limit) showToast("Monthly message limit exceeded. See Settings → Plan & usage.", "error");
+    else if (data.near_limit) showToast("Over 80% of this month’s messages used.", "error");
+  } catch {}
+}
+
+async function loadPlanUsage() {
+  const body = document.getElementById("planUsageBody");
+  if (!body || userRole !== "admin") return;
+  const res = await fetch("/api/org/plan", { headers: getAuthHeaders() });
+  if (!res.ok) {
+    body.innerHTML = '<p class="empty">Could not load plan details.</p>';
+    return;
+  }
+  const data = await res.json();
+  const fmt = (n) => Number(n || 0).toLocaleString("en-IN");
+  const plan = data.plan;
+  const used = data.usage.messages_month;
+  const limit = plan?.message_limit ?? null;
+  const pct = limit ? Math.min(100, Math.round((used / Math.max(limit, 1)) * 100)) : 0;
+  const level = data.over_limit ? "over" : data.near_limit ? "near" : "ok";
+  let price = "";
+  if (plan) {
+    try {
+      price = new Intl.NumberFormat("en-IN", {
+        style: "currency",
+        currency: plan.currency || "INR",
+        maximumFractionDigits: 0,
+      }).format(plan.price_monthly);
+    } catch {
+      price = `${plan.currency} ${plan.price_monthly}`;
+    }
+  }
+  body.innerHTML = `
+    <div class="plan-summary">
+      <div class="plan-summary-head">
+        <h4>${plan ? escapeHtml(plan.name) : "No plan assigned"}</h4>
+        <span class="page-greeting">${plan ? `${price} / month` : "Unlimited usage"}</span>
+      </div>
+      <p>Messages this month: <strong>${fmt(used)}</strong>${limit != null ? ` of ${fmt(limit)}` : ""}</p>
+      ${
+        limit != null
+          ? `<div class="sa-usage sa-usage--${level}"><span class="sa-usage-bar"><span style="width:${pct}%"></span></span><span class="sa-usage-pct">${pct}%</span></div>`
+          : ""
+      }
+      ${
+        data.over_limit
+          ? '<p class="plan-warning is-over">You are over this month’s message limit. Contact support to upgrade.</p>'
+          : data.near_limit
+            ? '<p class="plan-warning">You have used over 80% of this month’s messages.</p>'
+            : ""
+      }
+      <p class="agents-settings-help">Groups: ${fmt(data.usage.groups)}${plan?.max_groups != null ? ` of ${fmt(plan.max_groups)}` : ""} · Agents: ${fmt(data.usage.agents)}${plan?.max_agents != null ? ` of ${fmt(plan.max_agents)}` : ""} · Managers: ${fmt(data.usage.managers)}</p>
+    </div>`;
 }
 
 function refreshApp() {
@@ -151,6 +313,12 @@ function getSelectedAgentIds(containerSelector) {
     .filter((n) => Number.isFinite(n));
 }
 
+function getSelectedManagerIds(containerSelector) {
+  return [...document.querySelectorAll(`${containerSelector} input[type=checkbox]:checked`)]
+    .map((c) => Number(c.value))
+    .filter((n) => Number.isFinite(n));
+}
+
 function renderAgentCheckboxes(containerId, selected = []) {
   const wrap = document.getElementById(containerId);
   if (!wrap) return;
@@ -161,8 +329,24 @@ function renderAgentCheckboxes(containerId, selected = []) {
   wrap.innerHTML = agentsData
     .map(
       (a) => `<label class="checkbox-label"><input type="checkbox" value="${a.id}" ${
-        selected.includes(a.id) ? "checked" : ""
-      }> ${a.phone}</label>`
+        selected.includes(Number(a.id)) || selected.includes(a.id) ? "checked" : ""
+      }> ${escapeHtml(a.username || a.phone)}</label>`
+    )
+    .join("");
+}
+
+function renderManagerCheckboxes(containerId, selected = []) {
+  const wrap = document.getElementById(containerId);
+  if (!wrap) return;
+  if (!managersData.length) {
+    wrap.innerHTML = `<small style="color:var(--text-muted);">No managers created yet.</small>`;
+    return;
+  }
+  wrap.innerHTML = managersData
+    .map(
+      (m) => `<label class="checkbox-label"><input type="checkbox" value="${m.id}" ${
+        selected.includes(Number(m.id)) || selected.includes(m.id) ? "checked" : ""
+      }> ${escapeHtml(m.username || m.phone)}</label>`
     )
     .join("");
 }
@@ -186,7 +370,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupPwaUpdateUX();
   window.addEventListener("popstate", onPopState);
   document.getElementById("sessionDate").value = new Date().toISOString().split("T")[0];
-  if (userRole === "admin") await loadAgents();
+  if (userRole === "admin") {
+    await loadAgents();
+    await loadManagers();
+    if (!isImpersonating) await loadAdminIdentity();
+    warnIfNearPlanLimit();
+  }
   await loadDashboard();
   if (userRole === "admin") await loadGroupsPage();
   if (userRole === "agent") await loadMyGroups();
@@ -227,16 +416,77 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   const openGroupFromClick = (e) => {
+    const accordion = e.target.closest("[data-accordion-trigger]");
+    if (accordion) {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleSessionAccordion(accordion);
+      return;
+    }
+    if (e.target.closest(".session-accordion-panel .actions, .entity-card-actions")) {
+      return;
+    }
     const t = e.target.closest("[data-open-group]");
     if (t) {
       const c = t.getAttribute("data-open-group");
       if (c) openGroupSlotDetail(c);
     }
   };
-  const dashTbody = document.getElementById("dashboardTable");
-  if (dashTbody) dashTbody.addEventListener("click", openGroupFromClick);
+  const groupsCards = document.getElementById("groupsCards");
+  if (groupsCards) {
+    groupsCards.addEventListener("click", openGroupFromClick);
+    groupsCards.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const card = e.target.closest("[data-open-group]");
+      if (!card || e.target.closest("button")) return;
+      e.preventDefault();
+      openGroupSlotDetail(card.getAttribute("data-open-group"));
+    });
+  }
+  const agentsCards = document.getElementById("agentsCards");
+  if (agentsCards) {
+    agentsCards.addEventListener("click", (e) => {
+      if (e.target.closest(".entity-card-actions")) return;
+      const card = e.target.closest("[data-agent-id]");
+      if (card) selectAgent(card.getAttribute("data-agent-id"));
+    });
+    agentsCards.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const card = e.target.closest("[data-agent-id]");
+      if (!card || e.target.closest("button")) return;
+      e.preventDefault();
+      selectAgent(card.getAttribute("data-agent-id"));
+    });
+  }
+  const managersCards = document.getElementById("managersCards");
+  if (managersCards) {
+    managersCards.addEventListener("click", (e) => {
+      if (e.target.closest(".entity-card-actions")) return;
+      const card = e.target.closest("[data-manager-id]");
+      if (card) selectManager(card.getAttribute("data-manager-id"));
+    });
+    managersCards.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const card = e.target.closest("[data-manager-id]");
+      if (!card || e.target.closest("button")) return;
+      e.preventDefault();
+      selectManager(card.getAttribute("data-manager-id"));
+    });
+  }
   const myGroupsTbody = document.getElementById("myGroupsTable");
   if (myGroupsTbody) myGroupsTbody.addEventListener("click", openGroupFromClick);
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeAddGroupModal();
+      closeCreateAgentModal();
+      closeCreateManagerModal();
+      closeModal();
+    }
+  });
+
+  hideAppSplash();
+  setPageChrome(currentTab);
 });
 
 async function syncUserRole() {
@@ -249,6 +499,22 @@ async function syncUserRole() {
     const data = await res.json();
     userRole = data?.role || localStorage.getItem("userRole") || "";
     if (userRole) localStorage.setItem("userRole", userRole);
+    isImpersonating = Boolean(data?.impersonating);
+    if (isImpersonating) {
+      localStorage.setItem("impersonatingOrg", data.orgName || "");
+      document.body.classList.add("is-impersonating");
+      renderImpersonationBanner(data.orgName);
+    } else {
+      localStorage.removeItem("impersonatingOrg");
+    }
+    if (userRole === "agent") {
+      window.location.href = "/agent.html";
+      return;
+    }
+    if (userRole === "manager") {
+      window.location.href = "/manager.html";
+      return;
+    }
   } catch {
     userRole = localStorage.getItem("userRole") || "";
   }
@@ -317,9 +583,10 @@ function applyPwaUpdate() {
 
 async function loadDashboard() {
   try {
-    const [statsRes, sessionsRes] = await Promise.all([
+    const [statsRes, sessionsRes, analyticsRes] = await Promise.all([
       fetch("/api/dashboard/stats", { headers: getAuthHeaders() }),
       fetch("/api/dashboard/sessions", { headers: getAuthHeaders() }),
+      fetch("/api/dashboard/analytics?days=7", { headers: getAuthHeaders() }),
     ]);
     if (statsRes.status === 401 || sessionsRes.status === 401) return logout();
 
@@ -331,9 +598,137 @@ async function loadDashboard() {
     document.getElementById("statEnded").textContent = stats.endedToday;
     document.getElementById("statMessages").textContent = stats.totalMessagesToday;
 
-    renderDashboardTable();
+    if (analyticsRes.ok) {
+      renderCharts(await analyticsRes.json());
+    }
+    if (userRole === "admin") renderGroupsCards();
   } catch (err) {
     console.error(err);
+  }
+}
+
+function chartColors() {
+  const styles = getComputedStyle(document.documentElement);
+  return {
+    blue: styles.getPropertyValue("--accent").trim() || "#3B82F6",
+    green: styles.getPropertyValue("--success").trim() || "#22C55E",
+    orange: styles.getPropertyValue("--warning").trim() || "#F59E0B",
+    purple: "#8B5CF6",
+    muted: styles.getPropertyValue("--text-muted").trim() || "#94A3B8",
+    text: styles.getPropertyValue("--text").trim() || "#0F172A",
+  };
+}
+
+function destroyChart(ref) {
+  if (ref) {
+    try {
+      ref.destroy();
+    } catch {
+      /* ignore */
+    }
+  }
+  return null;
+}
+
+function renderCharts(analytics) {
+  if (typeof Chart === "undefined") return;
+  const colors = chartColors();
+  const mix = analytics.mix || {};
+  const byGroup = analytics.byGroup || [];
+  const series = analytics.series || [];
+  const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+
+  const mixCanvas = document.getElementById("chartStatusMix");
+  if (mixCanvas) {
+    chartStatusMix = destroyChart(chartStatusMix);
+    chartStatusMix = new Chart(mixCanvas, {
+      type: "doughnut",
+      data: {
+        labels: ["Idle", "Active", "Excel ready", "Ended"],
+        datasets: [
+          {
+            data: [
+              mix.idle || 0,
+              mix.active || 0,
+              mix.excel_ready || 0,
+              mix.ended || 0,
+            ],
+            backgroundColor: [colors.muted, colors.blue, colors.green, colors.orange],
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        animation: reduceMotion ? false : { duration: 700 },
+        plugins: { legend: { position: "bottom", labels: { color: colors.text } } },
+      },
+    });
+  }
+
+  const groupCanvas = document.getElementById("chartByGroup");
+  if (groupCanvas) {
+    chartByGroup = destroyChart(chartByGroup);
+    chartByGroup = new Chart(groupCanvas, {
+      type: "bar",
+      data: {
+        labels: byGroup.map((g) => g.code),
+        datasets: [
+          {
+            label: "Messages",
+            data: byGroup.map((g) => g.messages),
+            backgroundColor: colors.blue,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        animation: reduceMotion ? false : { duration: 700 },
+        scales: {
+          x: { ticks: { color: colors.text }, grid: { display: false } },
+          y: { beginAtZero: true, ticks: { color: colors.text } },
+        },
+        plugins: { legend: { display: false } },
+      },
+    });
+  }
+
+  const seriesCanvas = document.getElementById("chartSeries");
+  if (seriesCanvas) {
+    chartSeries = destroyChart(chartSeries);
+    chartSeries = new Chart(seriesCanvas, {
+      type: "line",
+      data: {
+        labels: series.map((d) => d.date),
+        datasets: [
+          {
+            label: "Excel ready",
+            data: series.map((d) => d.excel_ready),
+            borderColor: colors.green,
+            backgroundColor: "transparent",
+            tension: 0.35,
+          },
+          {
+            label: "Messages",
+            data: series.map((d) => d.messages),
+            borderColor: colors.blue,
+            backgroundColor: "transparent",
+            tension: 0.35,
+          },
+        ],
+      },
+      options: {
+        responsive: true,
+        maintainAspectRatio: false,
+        animation: reduceMotion ? false : { duration: 700 },
+        scales: {
+          x: { ticks: { color: colors.text, maxRotation: 0 }, grid: { display: false } },
+          y: { beginAtZero: true, ticks: { color: colors.text } },
+        },
+        plugins: { legend: { position: "bottom", labels: { color: colors.text } } },
+      },
+    });
   }
 }
 
@@ -343,52 +738,87 @@ function formatTimesCell(times) {
   return "";
 }
 
-function renderDashboardTable() {
-  const tbody = document.getElementById("dashboardTable");
-  const q = (currentSearch || "").toLowerCase();
-  const filtered = dashboardData.filter((g) =>
-    String(g.group_code || "")
-      .toLowerCase()
-      .includes(q)
-  );
-  if (!filtered.length) {
-    tbody.innerHTML = `<tr><td colspan="7" class="empty">No groups found</td></tr>`;
-    return;
-  }
-  tbody.innerHTML = filtered
-    .map((g) => {
-      const statusClass = "badge badge-" + g.status;
-      const statusLabel = g.status.replace("_", " ");
-      const downloadBtn =
-        g.status === "excel_ready" && g.session_id
-          ? `<button class="btn btn-success btn-sm" onclick="downloadExcel(${g.session_id})"><i class="fa-solid fa-download"></i> Excel</button>`
-          : "";
-      const gc = escapeHtml(g.group_code);
-      return `
-      <tr>
-        <td>
-          <button type="button" class="btn btn-link dashboard-group-open" data-open-group="${gc}">
-            <strong>${gc}</strong>
-          </button>
-        </td>
-        <td>${formatTimesCell(g.times)}</td>
-        <td><span class="${statusClass}">${statusLabel}</span></td>
-        <td>${g.slot || "-"}</td>
-        <td>${g.message_count || 0}</td>
-        <td>${g.owner_phone || "-"}</td>
-        <td class="actions">
-          <button type="button" class="btn btn-secondary btn-sm dashboard-group-open" data-open-group="${gc}" title="View by time slot"><i class="fa-solid fa-clock"></i></button>
-          <button class="btn btn-success btn-sm" onclick="downloadGroupReport('${g.group_code}')" title="Group Report"><i class="fa-solid fa-chart-bar"></i></button>
-          ${downloadBtn}
-        </td>
-      </tr>`;
+function sessionRowActions(sessionLike, groupCode) {
+  const downloadBtn =
+    canDownloadExcel() && sessionLike.status === "excel_ready" && sessionLike.session_id
+      ? `<button type="button" class="btn btn-success btn-sm" onclick="event.stopPropagation();downloadExcel(${sessionLike.session_id})"><i class="fa-solid fa-download"></i> Excel</button>`
+      : sessionLike.status === "excel_ready"
+        ? `<span class="badge badge-excel_ready">Excel ready</span>`
+        : "";
+  const gc = escapeHtml(groupCode);
+  const reportBtn = canDownloadExcel()
+    ? `<button type="button" class="btn btn-secondary btn-sm" onclick="event.stopPropagation();downloadGroupReport('${gc}')"><i class="fa-solid fa-chart-bar"></i></button>`
+    : "";
+  return `${downloadBtn}${reportBtn}`;
+}
+
+function renderSessionAccordion(g) {
+  const others = Array.isArray(g.other_sessions) ? g.other_sessions : [];
+  const status = g.status || "idle";
+  const statusLabel = String(status).replace(/_/g, " ");
+  const primaryLine = g.slot
+    ? `${escapeHtml(g.slot)} · ${escapeHtml(statusLabel)} · ${g.message_count || 0} msgs`
+    : "No session today";
+  const extraCount = others.length;
+  const panelId = `sess-panel-${escapeHtml(g.group_code)}`;
+
+  const otherRows = others
+    .map((o) => {
+      const st = String(o.status || "idle").replace(/_/g, " ");
+      return `<li class="session-accordion-item">
+        <div class="session-accordion-item-main">
+          <span class="badge badge-${escapeHtml(o.status || "idle")}">${escapeHtml(st)}</span>
+          <strong>${escapeHtml(o.slot || "—")}</strong>
+          <span class="muted">${o.message_count || 0} msgs · ${escapeHtml(o.owner_phone || "—")}</span>
+        </div>
+        <div class="actions">${sessionRowActions(o, g.group_code)}</div>
+      </li>`;
     })
     .join("");
+
+  return `<div class="session-accordion">
+    <button type="button" class="session-accordion-trigger" aria-expanded="false" aria-controls="${panelId}" data-accordion-trigger>
+      <span class="session-accordion-summary">
+        <span class="badge badge-${escapeHtml(status)}">${escapeHtml(statusLabel)}</span>
+        <span>${primaryLine}</span>
+      </span>
+      <span class="session-accordion-meta">
+        ${extraCount ? `<span class="chip">+${extraCount} more</span>` : ""}
+        <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
+      </span>
+    </button>
+    <div class="session-accordion-panel" id="${panelId}" hidden>
+      <div class="session-accordion-primary">
+        <div>
+          <div class="muted">Primary today</div>
+          <strong>${escapeHtml(g.slot || "—")}</strong>
+          <span class="muted"> · ${escapeHtml(g.owner_phone || "—")}</span>
+        </div>
+        <div class="actions">${sessionRowActions(g, g.group_code)}</div>
+      </div>
+      ${
+        otherRows
+          ? `<ul class="session-accordion-list">${otherRows}</ul>`
+          : `<p class="muted session-accordion-empty">No other sessions today.</p>`
+      }
+    </div>
+  </div>`;
+}
+
+function toggleSessionAccordion(trigger) {
+  const panelId = trigger.getAttribute("aria-controls");
+  const panel = panelId ? document.getElementById(panelId) : null;
+  if (!panel) return;
+  const open = trigger.getAttribute("aria-expanded") === "true";
+  const next = !open;
+  trigger.setAttribute("aria-expanded", String(next));
+  panel.hidden = !next;
+  trigger.classList.toggle("is-open", next);
 }
 
 function filterGroups() {
-  currentSearch = document.getElementById("searchInput").value || "";
-  renderDashboardTable();
+  currentSearch = document.getElementById("searchInput")?.value || "";
+  renderGroupsCards();
 }
 
 function formatSessionDateTime(iso) {
@@ -463,7 +893,7 @@ function onPopState() {
     });
   } else {
     hideGroupSlotsUI({ skipHistory: true });
-    document.getElementById("pageTitle").textContent = "Dashboard";
+    restoreActiveTabChrome();
   }
 }
 
@@ -475,7 +905,10 @@ function showGroupSlotsUI(code, opts = {}) {
   if (page) page.hidden = false;
   const titleEl = document.getElementById("groupSlotPageTitle");
   if (titleEl) titleEl.textContent = `${code} · time slots`;
-  document.getElementById("pageTitle").textContent = `${code} · slots`;
+  setPageChrome(currentTab, {
+    title: `${code} · slots`,
+    greeting: "Time slots and bills for the selected day",
+  });
   const dateEl = document.getElementById("groupSlotPageDate");
   if (dateEl && !opts.preserveDate) {
     dateEl.value = new Date().toISOString().split("T")[0];
@@ -505,12 +938,7 @@ function closeGroupSlotsPage() {
   } else {
     history.replaceState({}, "", "/");
     hideGroupSlotsUI();
-    document.getElementById("pageTitle").textContent = "Dashboard";
-    document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
-    const dash = document.getElementById("tab-dashboard");
-    if (dash) dash.classList.add("active");
-    document.querySelectorAll(".sidebar nav a").forEach((a) => a.classList.remove("active"));
-    document.getElementById("navDashboard")?.classList.add("active");
+    restoreActiveTabChrome();
   }
 }
 
@@ -552,7 +980,7 @@ function renderGroupSlotCards(data) {
   if (!cards) return;
   const slots = data.slots || [];
   const dateLabel = escapeHtml(data.date || "");
-  const isAdmin = userRole === "admin";
+  const allowBillUpload = canUploadBill();
   if (!slots.length) {
     cards.innerHTML = `<p class="empty" style="grid-column:1/-1;text-align:center;padding:24px;">No time slots configured for this group.</p>`;
     return;
@@ -569,9 +997,11 @@ function renderGroupSlotCards(data) {
       const statusClass = "badge badge-" + session.status;
       const statusLabel = escapeHtml(String(session.status).replace(/_/g, " "));
       const excelBtn =
-        session.status === "excel_ready" && session.has_excel
+        canDownloadExcel() && session.status === "excel_ready" && session.has_excel
           ? `<button type="button" class="btn btn-success btn-sm" onclick="downloadExcel(${session.id})"><i class="fa-solid fa-download"></i> Excel</button>`
-          : "";
+          : session.status === "excel_ready"
+            ? `<span class="badge badge-excel_ready">Excel ready</span>`
+            : "";
       const endedRow = session.ended_at
         ? `<span><strong>Ended:</strong> ${escapeHtml(formatSessionDateTime(session.ended_at))}</span>`
         : "";
@@ -589,13 +1019,13 @@ function renderGroupSlotCards(data) {
             <button type="button" class="btn btn-secondary btn-sm" onclick="openBillPreview(${session.id})"><i class="fa-solid fa-eye"></i> View</button>
             <button type="button" class="btn btn-secondary btn-sm" onclick="downloadSessionBill(${session.id})"><i class="fa-solid fa-download"></i> Download</button>
             ${
-              isAdmin
+              allowBillUpload
                 ? `<button type="button" class="btn btn-danger btn-sm" onclick="removeSessionBill(${session.id})"><i class="fa-solid fa-trash"></i> Remove bill</button>`
                 : ""
             }
           </div>
         </div>`;
-      } else if (isAdmin) {
+      } else if (allowBillUpload) {
         billBlock = `
         <div class="slot-bill-block">
           <p class="slot-bill-label"><strong>Final bill</strong></p>
@@ -671,46 +1101,316 @@ async function loadAgents() {
   renderAgentsTable();
 }
 
-function renderAgentsTable() {
-  const tbody = document.getElementById("agentsAdminTable");
-  if (!tbody) return;
-  if (!agentsData.length) {
-    tbody.innerHTML = `<tr><td colspan="4" class="empty">No agents yet</td></tr>`;
+async function loadManagers() {
+  if (userRole !== "admin") return;
+  const res = await fetch("/api/managers", { headers: getAuthHeaders() });
+  if (res.status === 401) return logout();
+  if (res.status === 403) return;
+  managersData = await res.json();
+  renderManagerCheckboxes("addGroupManagerCheckboxes");
+  renderManagersTable();
+}
+
+async function loadManagersPage() {
+  if (userRole !== "admin") return;
+  const dateInput = document.getElementById("managerDetailDate");
+  if (dateInput && !dateInput.value) {
+    dateInput.value = new Date().toISOString().split("T")[0];
+  }
+  await loadManagers();
+  if (selectedManagerId) await selectManager(selectedManagerId);
+}
+
+function renderManagersTable() {
+  const wrap = document.getElementById("managersCards");
+  if (!wrap) return;
+  if (!managersData.length) {
+    wrap.innerHTML = `<div class="empty-state"><p>No managers yet.</p><button type="button" class="btn btn-primary" onclick="openCreateManagerModal()"><i class="fa-solid fa-plus"></i> Create manager</button></div>`;
     return;
   }
-  tbody.innerHTML = agentsData
+  wrap.innerHTML = managersData
+    .map((m) => {
+      const selected = selectedManagerId === m.id ? " is-selected" : "";
+      return `<article class="entity-card entity-card--agent${selected}" role="button" tabindex="0" data-manager-id="${m.id}">
+        <div class="entity-card-top">
+          <div class="entity-avatar" aria-hidden="true">${escapeHtml((m.username || m.phone || "?").slice(0, 1).toUpperCase())}</div>
+          <div>
+            <h3>${escapeHtml(m.username || "Manager")}</h3>
+            <p class="muted">${escapeHtml(m.phone || "—")}</p>
+          </div>
+        </div>
+        <div class="entity-card-meta">Created ${m.created_at ? new Date(m.created_at).toLocaleDateString() : "—"}</div>
+        <div class="entity-card-actions">
+          <button type="button" class="btn btn-primary btn-sm" onclick="event.stopPropagation();selectManager(${m.id})"><i class="fa-solid fa-eye"></i> Open</button>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="event.stopPropagation();resetManagerPassword(${m.id})"><i class="fa-solid fa-key"></i></button>
+          <button type="button" class="btn btn-danger btn-sm" onclick="event.stopPropagation();deleteManager(${m.id})"><i class="fa-solid fa-trash"></i></button>
+        </div>
+      </article>`;
+    })
+    .join("");
+}
+
+function openCreateManagerModal() {
+  const modal = document.getElementById("createManagerModal");
+  if (!modal) return;
+  document.getElementById("newManagerUsername").value = "";
+  document.getElementById("newManagerPhone").value = "";
+  document.getElementById("newManagerPassword").value = "";
+  modal.classList.add("show");
+  document.getElementById("newManagerUsername").focus();
+}
+
+function closeCreateManagerModal() {
+  document.getElementById("createManagerModal")?.classList.remove("show");
+}
+
+async function createManager() {
+  const username = (document.getElementById("newManagerUsername").value || "").trim();
+  const phone = normalizeDigits(document.getElementById("newManagerPhone").value);
+  const password = document.getElementById("newManagerPassword").value;
+  if (!username || !phone || !password || password.length < 4) {
+    return showToast("Enter username, phone and password (min 4 chars).", "error");
+  }
+  const res = await fetch("/api/managers", {
+    method: "POST",
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ username, phone, password }),
+  });
+  const data = await res.json();
+  if (!res.ok) return showToast(data.error || "Failed to create manager", "error");
+  showToast("Manager created");
+  closeCreateManagerModal();
+  await loadManagersPage();
+  await loadGroupsPage();
+  if (data.manager?.id) await selectManager(data.manager.id);
+}
+
+async function deleteManager(id) {
+  if (!confirm("Delete this manager?")) return;
+  const res = await fetch(`/api/managers/${id}`, { method: "DELETE", headers: getAuthHeaders() });
+  const data = await res.json();
+  if (!res.ok) return showToast(data.error || "Failed to delete manager", "error");
+  showToast("Manager deleted");
+  if (selectedManagerId === Number(id)) {
+    selectedManagerId = null;
+    const card = document.getElementById("managerDetailCard");
+    if (card) card.hidden = true;
+  }
+  await loadManagersPage();
+  await loadGroupsPage();
+}
+
+async function selectManager(id) {
+  selectedManagerId = Number(id);
+  renderManagersTable();
+  const card = document.getElementById("managerDetailCard");
+  const dateInput = document.getElementById("managerDetailDate");
+  if (!card) return;
+  card.hidden = false;
+  if (dateInput && !dateInput.value) {
+    dateInput.value = new Date().toISOString().split("T")[0];
+  }
+  await reloadSelectedManagerDetail();
+  card.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+async function reloadSelectedManagerDetail() {
+  if (!selectedManagerId) return;
+  const date = document.getElementById("managerDetailDate")?.value || "";
+  const res = await fetch(
+    `/api/managers/${selectedManagerId}?date=${encodeURIComponent(date)}`,
+    { headers: getAuthHeaders() }
+  );
+  if (res.status === 401) return logout();
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    return showToast(data.error || "Failed to load manager details", "error");
+  }
+  const data = await res.json();
+  const manager = data.manager || {};
+  document.getElementById("managerDetailTitle").textContent =
+    `Manager · ${manager.username || manager.phone || "#" + manager.id}`;
+  document.getElementById("managerDetailMeta").innerHTML = `
+    <div><strong>Username:</strong> ${escapeHtml(manager.username || "—")}</div>
+    <div><strong>Phone:</strong> ${escapeHtml(manager.phone || "—")}</div>
+    <div><strong>Created:</strong> ${manager.created_at ? new Date(manager.created_at).toLocaleString() : "—"}</div>
+  `;
+  const summary = data.summary || {};
+  document.getElementById("managerDetailSummary").innerHTML = `
+    <div class="stat-card"><div class="stat-info"><h3>${summary.totalGroups ?? 0}</h3><p>Assigned groups</p></div></div>
+    <div class="stat-card"><div class="stat-info"><h3>${summary.activeSessions ?? 0}</h3><p>Active sessions</p></div></div>
+    <div class="stat-card"><div class="stat-info"><h3>${summary.endedToday ?? 0}</h3><p>Excel ready</p></div></div>
+    <div class="stat-card"><div class="stat-info"><h3>${summary.totalMessagesToday ?? 0}</h3><p>Messages</p></div></div>
+  `;
+  const tbody = document.getElementById("managerDetailGroups");
+  const groups = data.groups || [];
+  if (!groups.length) {
+    tbody.innerHTML =
+      '<tr><td colspan="6" class="empty">No groups assigned yet. Assign this manager from the Groups tab.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = groups
     .map(
-      (a) => `<tr>
-      <td data-label="ID">#${a.id}</td>
-      <td data-label="Phone">${a.phone}</td>
-      <td data-label="Created">${new Date(a.created_at).toLocaleDateString()}</td>
-      <td data-label="Actions" class="actions">
-        <button class="btn btn-secondary btn-sm" onclick="resetAgentPassword(${a.id})"><i class="fa-solid fa-key"></i> Reset pwd</button>
-        <button class="btn btn-danger btn-sm" onclick="deleteAgent(${a.id})"><i class="fa-solid fa-trash"></i></button>
-      </td>
+      (g) => `<tr>
+      <td><strong>${escapeHtml(g.code)}</strong></td>
+      <td>${escapeHtml((g.times || []).join(", ") || "—")}</td>
+      <td>${g.totalSessions ?? 0}</td>
+      <td>${g.activeSessions ?? 0}</td>
+      <td>${g.excelReady ?? 0}</td>
+      <td>${g.totalMessages ?? 0}</td>
     </tr>`
     )
     .join("");
 }
 
+async function resetManagerPassword(id) {
+  const newPassword = prompt("Enter new password for this manager (min 4 chars):");
+  if (!newPassword) return;
+  const res = await fetch(`/api/managers/${id}/reset-password`, {
+    method: "POST",
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ newPassword }),
+  });
+  const data = await res.json();
+  if (!res.ok) return showToast(data.error || "Reset failed", "error");
+  showToast("Manager password reset");
+}
+
+function selectedManagerNames(managerIds = []) {
+  if (!managerIds.length) return "";
+  return managerIds
+    .map((id) => managersData.find((m) => m.id === Number(id))?.username || managersData.find((m) => m.id === Number(id))?.phone || `#${id}`)
+    .join(", ");
+}
+
+async function loadPermissionsSettings() {
+  if (userRole !== "admin") return;
+  const res = await fetch("/api/settings/permissions", { headers: getAuthHeaders() });
+  if (!res.ok) return;
+  const data = await res.json();
+  const toggle = document.getElementById("managersCanEditGroupsToggle");
+  if (toggle) toggle.checked = Boolean(data.managers_can_edit_groups);
+  const tbody = document.querySelector("#permissionsMatrix tbody");
+  if (!tbody) return;
+  const rows = [
+    ["See Excel ready status", data.matrix?.excel_status],
+    ["Download Excel / reports", data.matrix?.excel_download],
+    ["View / download bills", data.matrix?.bill_view_download],
+    ["Upload / remove bills", data.matrix?.bill_upload],
+    ["Edit groups", data.matrix?.edit_groups],
+    ["Manage agents & managers", data.matrix?.manage_staff],
+  ];
+  const cell = (v) => (v ? "Yes" : "No");
+  tbody.innerHTML = rows
+    .map(
+      ([label, m]) => `<tr>
+      <td>${escapeHtml(label)}</td>
+      <td>${cell(m?.admin)}</td>
+      <td>${cell(m?.manager)}</td>
+      <td>${cell(m?.agent)}</td>
+    </tr>`
+    )
+    .join("");
+}
+
+async function saveManagersCanEditGroups() {
+  const toggle = document.getElementById("managersCanEditGroupsToggle");
+  const enabled = Boolean(toggle?.checked);
+  const res = await fetch("/api/settings/permissions", {
+    method: "POST",
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ managers_can_edit_groups: enabled }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) return showToast(data.error || "Failed to save", "error");
+  showToast(enabled ? "Managers can edit assigned groups" : "Managers cannot edit groups");
+  await loadPermissionsSettings();
+}
+
+async function loadAgentsPage() {
+  if (userRole !== "admin") return;
+  const dateInput = document.getElementById("agentDetailDate");
+  if (dateInput && !dateInput.value) {
+    dateInput.value = new Date().toISOString().split("T")[0];
+  }
+  await loadAgents();
+  if (selectedAgentId) {
+    await selectAgent(selectedAgentId);
+  }
+}
+
+function renderAgentsTable() {
+  const wrap = document.getElementById("agentsCards");
+  const tbody = document.getElementById("agentsAdminTable");
+  if (!wrap && !tbody) return;
+  if (!agentsData.length) {
+    if (wrap) wrap.innerHTML = `<div class="empty-state"><p>No agents yet.</p><button type="button" class="btn btn-primary" onclick="openCreateAgentModal()"><i class="fa-solid fa-plus"></i> Create agent</button></div>`;
+    if (tbody) tbody.innerHTML = "";
+    return;
+  }
+  if (wrap) {
+    wrap.innerHTML = agentsData
+      .map((a) => {
+        const selected = selectedAgentId === a.id ? " is-selected" : "";
+        return `<article class="entity-card entity-card--agent${selected}" role="button" tabindex="0" data-agent-id="${a.id}">
+          <div class="entity-card-top">
+            <div class="entity-avatar" aria-hidden="true">${escapeHtml((a.username || a.phone || "?").slice(0, 1).toUpperCase())}</div>
+            <div>
+              <h3>${escapeHtml(a.username || "Agent")}</h3>
+              <p class="muted">${escapeHtml(a.phone || "—")}</p>
+            </div>
+          </div>
+          <div class="entity-card-meta">Created ${a.created_at ? new Date(a.created_at).toLocaleDateString() : "—"}</div>
+          <div class="entity-card-actions">
+            <button type="button" class="btn btn-primary btn-sm" onclick="event.stopPropagation();selectAgent(${a.id})"><i class="fa-solid fa-eye"></i> Open</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="event.stopPropagation();resetAgentPassword(${a.id})"><i class="fa-solid fa-key"></i></button>
+            <button type="button" class="btn btn-danger btn-sm" onclick="event.stopPropagation();deleteAgent(${a.id})"><i class="fa-solid fa-trash"></i></button>
+          </div>
+        </article>`;
+      })
+      .join("");
+  }
+  if (tbody) {
+    tbody.innerHTML = agentsData
+      .map((a) => `<tr><td>${a.id}</td><td>${escapeHtml(a.username || "")}</td><td>${escapeHtml(a.phone || "")}</td></tr>`)
+      .join("");
+  }
+}
+
+function openCreateAgentModal() {
+  const modal = document.getElementById("createAgentModal");
+  if (!modal) return;
+  document.getElementById("newAgentUsername").value = "";
+  document.getElementById("newAgentPhone").value = "";
+  document.getElementById("newAgentPassword").value = "";
+  modal.classList.add("show");
+  document.getElementById("newAgentUsername").focus();
+}
+
+function closeCreateAgentModal() {
+  const modal = document.getElementById("createAgentModal");
+  if (modal) modal.classList.remove("show");
+}
+
 async function createAgent() {
+  const username = (document.getElementById("newAgentUsername").value || "").trim();
   const phone = normalizeDigits(document.getElementById("newAgentPhone").value);
   const password = document.getElementById("newAgentPassword").value;
-  if (!phone || !password || password.length < 4) {
-    return showToast("Enter phone and password (min 4 chars).", "error");
+  if (!username || !phone || !password || password.length < 4) {
+    return showToast("Enter username, phone and password (min 4 chars).", "error");
   }
   const res = await fetch("/api/agents", {
     method: "POST",
     headers: getAuthHeaders(),
-    body: JSON.stringify({ phone, password }),
+    body: JSON.stringify({ username, phone, password }),
   });
   const data = await res.json();
   if (!res.ok) return showToast(data.error || "Failed to create agent", "error");
   showToast("Agent created");
-  document.getElementById("newAgentPhone").value = "";
-  document.getElementById("newAgentPassword").value = "";
-  await loadAgents();
+  closeCreateAgentModal();
+  await loadAgentsPage();
   await loadGroupsPage();
+  if (data.agent?.id) await selectAgent(data.agent.id);
 }
 
 async function deleteAgent(id) {
@@ -719,8 +1419,76 @@ async function deleteAgent(id) {
   const data = await res.json();
   if (!res.ok) return showToast(data.error || "Failed to delete agent", "error");
   showToast("Agent deleted");
-  await loadAgents();
+  if (selectedAgentId === Number(id)) {
+    selectedAgentId = null;
+    const card = document.getElementById("agentDetailCard");
+    if (card) card.hidden = true;
+  }
+  await loadAgentsPage();
   await loadGroupsPage();
+}
+
+async function selectAgent(id) {
+  selectedAgentId = Number(id);
+  renderAgentsTable();
+  const card = document.getElementById("agentDetailCard");
+  const dateInput = document.getElementById("agentDetailDate");
+  if (!card) return;
+  card.hidden = false;
+  if (dateInput && !dateInput.value) {
+    dateInput.value = new Date().toISOString().split("T")[0];
+  }
+  await reloadSelectedAgentDetail();
+  card.scrollIntoView({ behavior: "smooth", block: "start" });
+}
+
+async function reloadSelectedAgentDetail() {
+  if (!selectedAgentId) return;
+  const date = document.getElementById("agentDetailDate")?.value || "";
+  const res = await fetch(
+    `/api/agents/${selectedAgentId}?date=${encodeURIComponent(date)}`,
+    { headers: getAuthHeaders() }
+  );
+  if (res.status === 401) return logout();
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    return showToast(data.error || "Failed to load agent details", "error");
+  }
+  const data = await res.json();
+  const agent = data.agent || {};
+  document.getElementById("agentDetailTitle").textContent =
+    `Agent · ${agent.username || agent.phone || "#" + agent.id}`;
+  document.getElementById("agentDetailMeta").innerHTML = `
+    <div><strong>Username:</strong> ${escapeHtml(agent.username || "—")}</div>
+    <div><strong>Phone:</strong> ${escapeHtml(agent.phone || "—")}</div>
+    <div><strong>Created:</strong> ${agent.created_at ? new Date(agent.created_at).toLocaleString() : "—"}</div>
+  `;
+  const summary = data.summary || {};
+  document.getElementById("agentDetailSummary").innerHTML = `
+    <div class="stat-card"><div class="stat-info"><h3>${summary.totalGroups ?? 0}</h3><p>Assigned groups</p></div></div>
+    <div class="stat-card"><div class="stat-info"><h3>${summary.activeSessions ?? 0}</h3><p>Active sessions</p></div></div>
+    <div class="stat-card"><div class="stat-info"><h3>${summary.endedToday ?? 0}</h3><p>Excel ready</p></div></div>
+    <div class="stat-card"><div class="stat-info"><h3>${summary.totalMessagesToday ?? 0}</h3><p>Messages</p></div></div>
+  `;
+  const tbody = document.getElementById("agentDetailGroups");
+  const groups = data.groups || [];
+  if (!groups.length) {
+    tbody.innerHTML =
+      '<tr><td colspan="6" class="empty">No groups assigned yet. Assign this agent from the Groups tab.</td></tr>';
+    return;
+  }
+  tbody.innerHTML = groups
+    .map(
+      (g) => `<tr>
+      <td><strong>${escapeHtml(g.code)}</strong></td>
+      <td>${escapeHtml((g.times || []).join(", ") || "—")}</td>
+      <td>${g.totalSessions ?? 0}</td>
+      <td>${g.activeSessions ?? 0}</td>
+      <td>${g.excelReady ?? 0}</td>
+      <td>${g.totalMessages ?? 0}</td>
+    </tr>`
+    )
+    .join("");
 }
 
 async function resetAgentPassword(id) {
@@ -737,10 +1505,87 @@ async function resetAgentPassword(id) {
 }
 
 function selectedAgentNames(agentIds = []) {
-  if (!agentIds.length) return "<span style='color:var(--text-muted)'>Unassigned</span>";
+  if (!agentIds.length) return "<span style='color:var(--text-muted)'>No agents</span>";
   return agentIds
-    .map((id) => agentsData.find((a) => a.id === Number(id))?.phone || `#${id}`)
+    .map((id) => {
+      const a = agentsData.find((x) => x.id === Number(id));
+      return a?.username || a?.phone || `#${id}`;
+    })
     .join(", ");
+}
+
+function openAddGroupModal() {
+  const modal = document.getElementById("addGroupModal");
+  if (!modal) return;
+  document.getElementById("groupCode").value = "";
+  document.querySelectorAll("#addGroupTimeCheckboxes input[type=checkbox]").forEach((c) => (c.checked = false));
+  document.querySelectorAll("#addGroupAgentCheckboxes input[type=checkbox]").forEach((c) => (c.checked = false));
+  document.querySelectorAll("#addGroupManagerCheckboxes input[type=checkbox]").forEach((c) => (c.checked = false));
+  renderAgentCheckboxes("addGroupAgentCheckboxes");
+  renderManagerCheckboxes("addGroupManagerCheckboxes");
+  modal.classList.add("show");
+  document.getElementById("groupCode").focus();
+}
+
+function closeAddGroupModal() {
+  const modal = document.getElementById("addGroupModal");
+  if (modal) modal.classList.remove("show");
+}
+
+function sessionByCode(code) {
+  return dashboardData.find((d) => d.group_code === code) || null;
+}
+
+function renderGroupsCards() {
+  const wrap = document.getElementById("groupsCards");
+  const tbody = document.getElementById("groupsTable");
+  if (!wrap) return;
+  const q = (currentSearch || "").toLowerCase();
+  const list = allGroupsData.filter((g) => String(g.code || "").toLowerCase().includes(q));
+  if (!list.length) {
+    wrap.innerHTML = `<div class="empty-state"><p>${allGroupsData.length ? "No groups match your search." : "No groups yet."}</p><button type="button" class="btn btn-primary" onclick="openAddGroupModal()"><i class="fa-solid fa-plus"></i> Add group</button></div>`;
+    if (tbody) tbody.innerHTML = "";
+    return;
+  }
+  wrap.innerHTML = list
+    .map((g) => {
+      const sess = sessionByCode(g.code) || {
+        group_code: g.code,
+        status: "idle",
+        slot: null,
+        message_count: 0,
+        other_sessions: [],
+        owner_phone: null,
+      };
+      const gc = escapeHtml(g.code);
+      const times = escapeHtml(formatTimesCell(g.times) || "—");
+      const agents = selectedAgentNames(g.agent_ids || []);
+      const managers = selectedManagerNames(g.manager_ids || []);
+      const managersLine = managers
+        ? `<p class="entity-card-agents muted">Managers: ${escapeHtml(managers)}</p>`
+        : `<p class="entity-card-agents muted">Managers: <span style="color:var(--text-muted)">None</span></p>`;
+      return `<article class="entity-card entity-card--group" data-open-group="${gc}" role="button" tabindex="0">
+        <div class="entity-card-top">
+          <h3>${gc}</h3>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="event.stopPropagation();openGroupSlotDetail('${gc}')" title="Open slots">
+            <i class="fa-solid fa-clock"></i>
+          </button>
+        </div>
+        <p class="entity-card-times"><i class="fa-solid fa-clock"></i> ${times}</p>
+        <p class="entity-card-agents muted">Agents: ${agents}</p>
+        ${managersLine}
+        ${renderSessionAccordion({ ...sess, group_code: g.code })}
+        <div class="entity-card-actions">
+          <button type="button" class="btn btn-primary btn-sm" onclick="event.stopPropagation();openEditModal('${g.code}', '${(g.times || []).join(",")}', '${(g.agent_ids || []).join(",")}', '${(g.manager_ids || []).join(",")}')"><i class="fa-solid fa-pen"></i> Edit</button>
+          <button type="button" class="btn btn-success btn-sm" onclick="event.stopPropagation();downloadGroupReport('${g.code}')"><i class="fa-solid fa-chart-bar"></i></button>
+          <button type="button" class="btn btn-danger btn-sm" onclick="event.stopPropagation();deleteGroup('${g.code}')"><i class="fa-solid fa-trash"></i></button>
+        </div>
+      </article>`;
+    })
+    .join("");
+  if (tbody) {
+    tbody.innerHTML = list.map((g) => `<tr><td>${escapeHtml(g.code)}</td></tr>`).join("");
+  }
 }
 
 async function loadGroupsPage() {
@@ -748,46 +1593,40 @@ async function loadGroupsPage() {
   const res = await fetch("/api/groups", { headers: getAuthHeaders() });
   if (res.status === 401) return logout();
   allGroupsData = await res.json();
-  const tbody = document.getElementById("groupsTable");
-  if (!allGroupsData.length) {
-    tbody.innerHTML = `<tr><td colspan="5" class="empty">No groups yet</td></tr>`;
-    return;
+  if (!dashboardData.length) {
+    try {
+      const sessionsRes = await fetch("/api/dashboard/sessions", { headers: getAuthHeaders() });
+      if (sessionsRes.ok) dashboardData = await sessionsRes.json();
+    } catch {
+      /* ignore */
+    }
   }
-  tbody.innerHTML = allGroupsData
-    .map(
-      (g) => `<tr>
-      <td><strong>${g.code}</strong></td>
-      <td>${g.times.join(", ")}</td>
-      <td>${selectedAgentNames(g.agent_ids || [])}</td>
-      <td>${new Date(g.created_at).toLocaleDateString()}</td>
-      <td class="actions">
-        <button class="btn btn-primary btn-sm" onclick="openEditModal('${g.code}', '${g.times.join(",")}', '${(g.agent_ids || []).join(",")}')"><i class="fa-solid fa-pen"></i></button>
-        <button class="btn btn-danger btn-sm" onclick="deleteGroup('${g.code}')"><i class="fa-solid fa-trash"></i></button>
-        <button class="btn btn-success btn-sm" onclick="downloadGroupReport('${g.code}')"><i class="fa-solid fa-chart-bar"></i></button>
-      </td>
-    </tr>`
-    )
-    .join("");
+  renderGroupsCards();
 }
 
 async function addGroup() {
   const code = document.getElementById("groupCode").value.trim();
-  const times = [...document.querySelectorAll("#tab-groups input[type=checkbox]:checked")].map((x) => x.value);
+  const times = [...document.querySelectorAll("#addGroupTimeCheckboxes input[type=checkbox]:checked")].map(
+    (x) => x.value
+  );
   const agentIds = getSelectedAgentIds("#addGroupAgentCheckboxes");
+  const managerIds = getSelectedManagerIds("#addGroupManagerCheckboxes");
   if (!code || !times.length) return showToast("Enter group code and select time slots.", "error");
 
   const res = await fetch("/api/groups", {
     method: "POST",
     headers: getAuthHeaders(),
-    body: JSON.stringify({ code, times, agentIds }),
+    body: JSON.stringify({ code, times, agentIds, managerIds }),
   });
   const data = await res.json();
   if (!res.ok) return showToast(data.error || "Failed to add group", "error");
 
   showToast("Group added successfully");
+  closeAddGroupModal();
   document.getElementById("groupCode").value = "";
-  document.querySelectorAll("#tab-groups input[type=checkbox]").forEach((c) => (c.checked = false));
+  document.querySelectorAll("#addGroupTimeCheckboxes input[type=checkbox]").forEach((c) => (c.checked = false));
   document.querySelectorAll("#addGroupAgentCheckboxes input[type=checkbox]").forEach((c) => (c.checked = false));
+  document.querySelectorAll("#addGroupManagerCheckboxes input[type=checkbox]").forEach((c) => (c.checked = false));
   await loadGroupsPage();
   await loadDashboard();
 }
@@ -803,15 +1642,17 @@ async function deleteGroup(code) {
   await loadAllSessions();
 }
 
-function openEditModal(code, timesCsv, agentCsv = "") {
+function openEditModal(code, timesCsv, agentCsv = "", managerCsv = "") {
   const times = timesCsv ? timesCsv.split(",") : [];
   const selected = agentCsv ? agentCsv.split(",").filter(Boolean).map(Number) : [];
+  const selectedManagers = managerCsv ? managerCsv.split(",").filter(Boolean).map(Number) : [];
   document.getElementById("editOldCode").value = code;
   document.getElementById("editCode").value = code;
   document.querySelectorAll("#editCheckboxes input[type=checkbox]").forEach((cb) => {
     cb.checked = times.includes(cb.value);
   });
   renderAgentCheckboxes("editGroupAgentCheckboxes", selected);
+  renderManagerCheckboxes("editGroupManagerCheckboxes", selectedManagers);
   document.getElementById("editModal").classList.add("show");
 }
 
@@ -824,12 +1665,13 @@ async function saveEditGroup() {
   const newCode = document.getElementById("editCode").value.trim();
   const times = [...document.querySelectorAll("#editCheckboxes input[type=checkbox]:checked")].map((x) => x.value);
   const agentIds = getSelectedAgentIds("#editGroupAgentCheckboxes");
+  const managerIds = getSelectedManagerIds("#editGroupManagerCheckboxes");
   if (!newCode || !times.length) return showToast("Enter group code and select time slots.", "error");
 
   const res = await fetch(`/api/groups/${oldCode}`, {
     method: "PUT",
     headers: getAuthHeaders(),
-    body: JSON.stringify({ newCode, times, agentIds }),
+    body: JSON.stringify({ newCode, times, agentIds, managerIds }),
   });
   const data = await res.json();
   if (!res.ok) return showToast(data.error || "Failed to update group", "error");
@@ -854,9 +1696,11 @@ async function loadAllSessions() {
       const statusClass = "badge badge-" + s.status;
       const statusLabel = s.status.replace("_", " ");
       const downloadBtn =
-        s.status === "excel_ready" && s.excel_path
+        canDownloadExcel() && s.status === "excel_ready" && s.excel_path
           ? `<button class="btn btn-success btn-sm" onclick="downloadExcel(${s.id})"><i class="fa-solid fa-download"></i></button>`
-          : "-";
+          : s.status === "excel_ready"
+            ? `<span class="badge badge-excel_ready">Ready</span>`
+            : "-";
       return `<tr>
         <td>#${s.id}</td>
         <td><strong>${s.group_code}</strong></td>
@@ -886,6 +1730,32 @@ function downloadMasterReport() {
   if (!date) return showToast("Please select a date first", "error");
   const token = localStorage.getItem("authToken") || "";
   window.open(`/api/report/date/${date}?token=${encodeURIComponent(token)}`, "_blank");
+}
+
+async function loadAdminIdentity() {
+  const usernameInput = document.getElementById("adminUsernameSetting");
+  const phoneInput = document.getElementById("adminPhoneSetting");
+  if (!usernameInput || !phoneInput) return;
+  const res = await fetch("/api/settings/identity", { headers: getAuthHeaders() });
+  if (!res.ok) return;
+  const data = await res.json();
+  usernameInput.value = data.username || "admin";
+  phoneInput.value = data.phone || "";
+}
+
+async function saveAdminIdentity() {
+  const username = (document.getElementById("adminUsernameSetting").value || "").trim();
+  const phone = (document.getElementById("adminPhoneSetting").value || "").trim();
+  const res = await fetch("/api/settings/identity", {
+    method: "POST",
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ username, phone }),
+  });
+  const data = await res.json();
+  if (!res.ok) return showToast(data.error || "Failed to save login details", "error");
+  localStorage.setItem("username", data.username || username);
+  showToast("Admin login details saved");
+  await loadAdminIdentity();
 }
 
 async function changePassword() {

@@ -1,5 +1,21 @@
 const { Pool, Client } = require("pg");
 require("dotenv").config();
+const { canonicalPhone, normalizePhoneDigits } = require("./phone");
+const { hashPassword, isBcryptHash } = require("./auth");
+
+function phoneMatchKey(phone) {
+  const canonical = canonicalPhone(phone);
+  if (canonical) return canonical;
+  return normalizePhoneDigits(phone);
+}
+
+const PHONE_MATCH_SQL = `
+  CASE
+    WHEN length(regexp_replace(phone, '\\D', '', 'g')) >= 10
+      THEN right(regexp_replace(phone, '\\D', '', 'g'), 10)
+    ELSE regexp_replace(phone, '\\D', '', 'g')
+  END
+`;
 
 function parseTimes(row) {
   const t = row.times;
@@ -126,8 +142,28 @@ async function initTables() {
     );
     if (!settings.length) {
       await conn.query("INSERT INTO settings (key, value) VALUES ('admin_password', $1)", [
-        process.env.ADMIN_PASSWORD || "admin123",
+        hashPassword(process.env.ADMIN_PASSWORD || "admin123"),
       ]);
+    } else if (!isBcryptHash(settings[0].value)) {
+      await conn.query("UPDATE settings SET value = $1 WHERE key = 'admin_password'", [
+        hashPassword(settings[0].value),
+      ]);
+    }
+
+    const { rows: adminUser } = await conn.query(
+      "SELECT * FROM settings WHERE key = 'admin_username'"
+    );
+    if (!adminUser.length) {
+      await conn.query("INSERT INTO settings (key, value) VALUES ('admin_username', $1)", [
+        process.env.ADMIN_USERNAME || "admin",
+      ]);
+    }
+    if (process.env.ADMIN_PHONE) {
+      await conn.query(
+        `INSERT INTO settings (key, value) VALUES ('admin_phone', $1)
+         ON CONFLICT (key) DO NOTHING`,
+        [String(process.env.ADMIN_PHONE)]
+      );
     }
 
     await conn.query(`
@@ -136,9 +172,16 @@ async function initTables() {
         phone VARCHAR(50) NOT NULL UNIQUE,
         password_hash TEXT NOT NULL,
         session_token VARCHAR(128),
+        username VARCHAR(50),
         created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
       )
     `);
+
+    await conn.query(`ALTER TABLE agents ADD COLUMN IF NOT EXISTS username VARCHAR(50)`);
+    await conn.query(`UPDATE agents SET username = phone WHERE username IS NULL OR username = ''`);
+    await conn.query(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_username_unique ON agents (LOWER(username))`
+    );
 
     await conn.query(`
       CREATE TABLE IF NOT EXISTS group_agents (
@@ -152,9 +195,137 @@ async function initTables() {
       "CREATE INDEX IF NOT EXISTS idx_group_agents_agent_id ON group_agents(agent_id)"
     );
 
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS managers (
+        id SERIAL PRIMARY KEY,
+        phone VARCHAR(50) NOT NULL UNIQUE,
+        password_hash TEXT NOT NULL,
+        session_token VARCHAR(128),
+        username VARCHAR(50),
+        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    await conn.query(`ALTER TABLE managers ADD COLUMN IF NOT EXISTS username VARCHAR(50)`);
+    await conn.query(`UPDATE managers SET username = phone WHERE username IS NULL OR username = ''`);
+    await conn.query(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_managers_username_unique ON managers (LOWER(username))`
+    );
+
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS group_managers (
+        group_code VARCHAR(50) NOT NULL REFERENCES groups_table(code) ON DELETE CASCADE,
+        manager_id INT NOT NULL REFERENCES managers(id) ON DELETE CASCADE,
+        PRIMARY KEY (group_code, manager_id)
+      )
+    `);
+
+    await conn.query(
+      "CREATE INDEX IF NOT EXISTS idx_group_managers_manager_id ON group_managers(manager_id)"
+    );
+
+    await conn.query(
+      `INSERT INTO settings (key, value) VALUES ('managers_can_edit_groups', '0')
+       ON CONFLICT (key) DO NOTHING`
+    );
+
+    await initTenancy(conn);
+
     await conn.query(
       `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS bill_image_path VARCHAR(512) DEFAULT NULL`
     );
+
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS whatsapp_picks (
+        phone VARCHAR(50) PRIMARY KEY,
+        group_code VARCHAR(50) NOT NULL,
+        updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
+    // Pre-index cleanup for legacy databases (e.g. Render live migrating from HEAD):
+    // 1. Close forgotten active sessions older than yesterday IST (preserves midnight crossover)
+    await conn.query(`
+      UPDATE sessions
+      SET status = 'ended', ended_at = COALESCE(ended_at, NOW())
+      WHERE status IN ('started', 'receiving')
+        AND session_date < ((NOW() AT TIME ZONE 'Asia/Kolkata')::date - INTERVAL '1 day')::date
+    `);
+
+    // 2. Deduplicate any remaining active rows per (group_code, slot, session_date), keeping newest id
+    await conn.query(`
+      UPDATE sessions s
+      SET status = 'ended', ended_at = COALESCE(s.ended_at, NOW())
+      WHERE s.status IN ('started', 'receiving')
+        AND EXISTS (
+          SELECT 1 FROM sessions newer
+          WHERE newer.status IN ('started', 'receiving')
+            AND newer.group_code = s.group_code
+            AND newer.slot = s.slot
+            AND newer.session_date = s.session_date
+            AND newer.id > s.id
+        )
+    `);
+
+    // 3. Deduplicate any remaining active rows per canonical owner_phone, keeping newest id
+    await conn.query(`
+      WITH ranked AS (
+        SELECT id,
+          ROW_NUMBER() OVER (
+            PARTITION BY (
+              CASE
+                WHEN length(regexp_replace(owner_phone, '\\D', '', 'g')) >= 10
+                  THEN right(regexp_replace(owner_phone, '\\D', '', 'g'), 10)
+                ELSE regexp_replace(owner_phone, '\\D', '', 'g')
+              END
+            )
+            ORDER BY id DESC
+          ) AS rn
+        FROM sessions
+        WHERE status IN ('started', 'receiving')
+      )
+      UPDATE sessions s
+      SET status = 'ended', ended_at = COALESCE(s.ended_at, NOW())
+      FROM ranked r
+      WHERE s.id = r.id AND r.rn > 1
+    `);
+
+    await conn.query(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_one_active_slot
+      ON sessions (group_code, slot, session_date)
+      WHERE status IN ('started', 'receiving')
+    `);
+
+    await conn.query(`
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_sessions_one_active_owner
+      ON sessions (
+        (
+          CASE
+            WHEN length(regexp_replace(owner_phone, '\\D', '', 'g')) >= 10
+              THEN right(regexp_replace(owner_phone, '\\D', '', 'g'), 10)
+            ELSE regexp_replace(owner_phone, '\\D', '', 'g')
+          END
+        )
+      )
+      WHERE status IN ('started', 'receiving')
+    `);
+
+    const { rows: pickRows } = await conn.query(
+      "SELECT phone, group_code FROM whatsapp_picks"
+    );
+    for (const row of pickRows) {
+      const key = phoneMatchKey(row.phone);
+      if (!key || key === row.phone) continue;
+      await conn.query("DELETE FROM whatsapp_picks WHERE phone = $1", [row.phone]);
+      await conn.query(
+        `INSERT INTO whatsapp_picks (phone, group_code, updated_at)
+         VALUES ($1, $2, CURRENT_TIMESTAMP)
+         ON CONFLICT (phone) DO UPDATE
+           SET group_code = EXCLUDED.group_code,
+               updated_at = CURRENT_TIMESTAMP`,
+        [key, row.group_code]
+      );
+    }
 
     console.log("✅ Database tables initialized");
   } finally {
@@ -162,8 +333,158 @@ async function initTables() {
   }
 }
 
-function parseAgentIds(row) {
-  const v = row.agent_ids;
+const DEFAULT_ORG_ID = 1;
+
+async function initTenancy(conn) {
+  await conn.query(`
+    CREATE TABLE IF NOT EXISTS plans (
+      id SERIAL PRIMARY KEY,
+      name VARCHAR(80) NOT NULL,
+      price_monthly NUMERIC(12,2) NOT NULL DEFAULT 0,
+      currency VARCHAR(8) NOT NULL DEFAULT 'INR',
+      message_limit INT,
+      max_groups INT,
+      max_agents INT,
+      features TEXT NOT NULL DEFAULT '',
+      is_public BOOLEAN NOT NULL DEFAULT TRUE,
+      sort_order INT NOT NULL DEFAULT 0,
+      active BOOLEAN NOT NULL DEFAULT TRUE,
+      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  await conn.query(`
+    CREATE TABLE IF NOT EXISTS organizations (
+      id SERIAL PRIMARY KEY,
+      name VARCHAR(120) NOT NULL,
+      slug VARCHAR(80) NOT NULL UNIQUE,
+      status VARCHAR(20) NOT NULL DEFAULT 'active' CHECK (status IN ('active','disabled')),
+      plan_id INT REFERENCES plans(id) ON DELETE SET NULL,
+      managers_can_edit_groups BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  const { rows: legacyEdit } = await conn.query(
+    "SELECT value FROM settings WHERE key = 'managers_can_edit_groups'"
+  );
+  const legacyCanEdit = legacyEdit[0]?.value === "1";
+  await conn.query(
+    `INSERT INTO organizations (id, name, slug, managers_can_edit_groups)
+     VALUES ($1, 'Default', 'default', $2)
+     ON CONFLICT (id) DO NOTHING`,
+    [DEFAULT_ORG_ID, legacyCanEdit]
+  );
+  await conn.query(
+    `SELECT setval(pg_get_serial_sequence('organizations','id'),
+       GREATEST((SELECT MAX(id) FROM organizations), 1))`
+  );
+
+  for (const table of ["groups_table", "agents", "managers"]) {
+    await conn.query(
+      `ALTER TABLE ${table} ADD COLUMN IF NOT EXISTS org_id INT NOT NULL DEFAULT ${DEFAULT_ORG_ID}
+       REFERENCES organizations(id) ON DELETE CASCADE`
+    );
+    await conn.query(`CREATE INDEX IF NOT EXISTS idx_${table}_org_id ON ${table}(org_id)`);
+  }
+
+  await conn.query(`
+    CREATE TABLE IF NOT EXISTS tenant_admins (
+      id SERIAL PRIMARY KEY,
+      org_id INT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      username VARCHAR(50) NOT NULL,
+      phone VARCHAR(50) NOT NULL DEFAULT '',
+      password_hash TEXT NOT NULL,
+      session_token VARCHAR(128),
+      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await conn.query(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_tenant_admins_username ON tenant_admins (LOWER(username))"
+  );
+
+  const { rows: existingAdmins } = await conn.query(
+    "SELECT 1 FROM tenant_admins WHERE org_id = $1 LIMIT 1",
+    [DEFAULT_ORG_ID]
+  );
+  if (!existingAdmins.length) {
+    const { rows: s } = await conn.query(
+      "SELECT key, value FROM settings WHERE key IN ('admin_username','admin_password','admin_phone')"
+    );
+    const map = Object.fromEntries(s.map((r) => [r.key, r.value]));
+    await conn.query(
+      `INSERT INTO tenant_admins (org_id, username, phone, password_hash)
+       VALUES ($1, $2, $3, $4)`,
+      [
+        DEFAULT_ORG_ID,
+        String(map.admin_username || process.env.ADMIN_USERNAME || "admin").toLowerCase(),
+        String(map.admin_phone || ""),
+        map.admin_password || hashPassword(process.env.ADMIN_PASSWORD || "admin123"),
+      ]
+    );
+  }
+
+  await conn.query(`
+    CREATE TABLE IF NOT EXISTS super_admins (
+      id SERIAL PRIMARY KEY,
+      username VARCHAR(50) NOT NULL,
+      password_hash TEXT NOT NULL,
+      session_token VARCHAR(128),
+      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await conn.query(
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_super_admins_username ON super_admins (LOWER(username))"
+  );
+  const { rows: supers } = await conn.query(
+    "SELECT id, username, password_hash FROM super_admins ORDER BY id LIMIT 1"
+  );
+  const envSaUser = process.env.SUPERADMIN_USERNAME
+    ? String(process.env.SUPERADMIN_USERNAME).trim().toLowerCase()
+    : null;
+  const envSaPass = process.env.SUPERADMIN_PASSWORD || null;
+  if (!supers.length) {
+    await conn.query("INSERT INTO super_admins (username, password_hash) VALUES ($1, $2)", [
+      envSaUser || "superadmin",
+      hashPassword(envSaPass || "superadmin123"),
+    ]);
+  } else if (envSaPass) {
+    await conn.query(
+      "UPDATE super_admins SET username = COALESCE($1, username), password_hash = $2 WHERE id = $3",
+      [envSaUser, hashPassword(envSaPass), supers[0].id]
+    );
+  }
+
+  await conn.query(`
+    CREATE TABLE IF NOT EXISTS impersonation_tokens (
+      token VARCHAR(128) PRIMARY KEY,
+      org_id INT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      super_admin_id INT NOT NULL REFERENCES super_admins(id) ON DELETE CASCADE,
+      expires_at TIMESTAMPTZ NOT NULL,
+      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  const { rows: planCount } = await conn.query("SELECT COUNT(*)::int AS n FROM plans");
+  if (!planCount[0].n) {
+    await conn.query(`
+      INSERT INTO plans (name, price_monthly, message_limit, max_groups, max_agents, features, sort_order)
+      VALUES
+        ('Starter', 999, 5000, 5, 5, 'Excel exports\nBill uploads', 1),
+        ('Pro', 2999, 25000, 25, 25, 'Managers & agents\nDashboard analytics', 2),
+        ('Enterprise', 7999, NULL, NULL, NULL, 'Priority support\nAll features', 3)
+    `);
+  }
+}
+
+function orgFilter(alias, orgId, params) {
+  if (orgId == null) return "";
+  params.push(orgId);
+  return ` AND ${alias}.org_id = $${params.length}`;
+}
+
+function parseIdList(row, key) {
+  const v = row[key];
   if (v == null) return [];
   if (Array.isArray(v)) return v.map(Number).filter((n) => !Number.isNaN(n));
   if (typeof v === "string") {
@@ -177,58 +498,128 @@ function parseAgentIds(row) {
   return [];
 }
 
-// Groups (includes agent_ids for admin UI)
-async function getGroups() {
-  const { rows } = await pool.query(`
-    SELECT g.code, g.times, g.created_at,
-      COALESCE(
-        (SELECT json_agg(ga.agent_id ORDER BY ga.agent_id)
-         FROM group_agents ga WHERE ga.group_code = g.code),
-        '[]'::json
-      ) AS agent_ids
+function parseAgentIds(row) {
+  return parseIdList(row, "agent_ids");
+}
+
+function parseManagerIds(row) {
+  return parseIdList(row, "manager_ids");
+}
+
+const GROUP_IDS_SELECT = `
+  COALESCE(
+    (SELECT json_agg(ga.agent_id ORDER BY ga.agent_id)
+     FROM group_agents ga WHERE ga.group_code = g.code),
+    '[]'::json
+  ) AS agent_ids,
+  COALESCE(
+    (SELECT json_agg(gm.manager_id ORDER BY gm.manager_id)
+     FROM group_managers gm WHERE gm.group_code = g.code),
+    '[]'::json
+  ) AS manager_ids
+`;
+
+function mapGroupRow(r) {
+  return {
+    ...r,
+    times: parseTimes(r),
+    agent_ids: parseAgentIds(r),
+    manager_ids: parseManagerIds(r),
+  };
+}
+
+// Groups (includes agent_ids + manager_ids for admin UI). orgId null = all orgs.
+async function getGroups(orgId = null) {
+  const params = [];
+  const where = orgId == null ? "" : "WHERE g.org_id = $1";
+  if (orgId != null) params.push(orgId);
+  const { rows } = await pool.query(
+    `
+    SELECT g.code, g.times, g.created_at, g.org_id,
+      ${GROUP_IDS_SELECT}
     FROM groups_table g
+    ${where}
     ORDER BY g.created_at DESC
-  `);
-  return rows.map((r) => ({ ...r, times: parseTimes(r), agent_ids: parseAgentIds(r) }));
+  `,
+    params
+  );
+  return rows.map(mapGroupRow);
+}
+
+async function groupInOrg(code, orgId) {
+  const { rows } = await pool.query(
+    "SELECT 1 FROM groups_table WHERE code = $1 AND org_id = $2 LIMIT 1",
+    [code, orgId]
+  );
+  return rows.length > 0;
+}
+
+/** Keep only ids that belong to the org (agents or managers table). */
+async function filterIdsInOrg(table, ids, orgId) {
+  if (!["agents", "managers"].includes(table)) throw new Error("bad table");
+  const nums = (ids || []).map(Number).filter((n) => Number.isFinite(n));
+  if (!nums.length) return [];
+  const { rows } = await pool.query(
+    `SELECT id FROM ${table} WHERE org_id = $1 AND id = ANY($2::int[])`,
+    [orgId, nums]
+  );
+  return rows.map((r) => r.id);
 }
 
 async function getGroupsForAgent(agentId) {
   const { rows } = await pool.query(
     `
     SELECT g.code, g.times, g.created_at,
-      COALESCE(
-        (SELECT json_agg(ga2.agent_id ORDER BY ga2.agent_id)
-         FROM group_agents ga2 WHERE ga2.group_code = g.code),
-        '[]'::json
-      ) AS agent_ids
+      ${GROUP_IDS_SELECT}
     FROM groups_table g
     INNER JOIN group_agents ga ON ga.group_code = g.code AND ga.agent_id = $1
     ORDER BY g.created_at DESC
   `,
     [agentId]
   );
-  return rows.map((r) => ({ ...r, times: parseTimes(r), agent_ids: parseAgentIds(r) }));
+  return rows.map(mapGroupRow);
+}
+
+async function getGroupsForManager(managerId) {
+  const { rows } = await pool.query(
+    `
+    SELECT g.code, g.times, g.created_at,
+      ${GROUP_IDS_SELECT}
+    FROM groups_table g
+    INNER JOIN group_managers gm ON gm.group_code = g.code AND gm.manager_id = $1
+    ORDER BY g.created_at DESC
+  `,
+    [managerId]
+  );
+  return rows.map(mapGroupRow);
 }
 
 /** Groups visible on WhatsApp for an agent phone: only assigned groups. */
 async function getGroupsForWhatsappPhone(phoneDigits) {
+  const key = phoneMatchKey(phoneDigits);
+  if (!key) return [];
   const { rows } = await pool.query(
     `
-    SELECT DISTINCT g.code, g.times, g.created_at,
-      COALESCE(
-        (SELECT json_agg(ga2.agent_id ORDER BY ga2.agent_id)
-         FROM group_agents ga2 WHERE ga2.group_code = g.code),
-        '[]'::json
-      ) AS agent_ids
+    SELECT g.code, g.times, g.created_at,
+      ${GROUP_IDS_SELECT}
     FROM groups_table g
-    INNER JOIN group_agents ga3 ON ga3.group_code = g.code
-    INNER JOIN agents a ON a.id = ga3.agent_id
-    WHERE regexp_replace(a.phone, '\\D', '', 'g') = $1
+    WHERE g.code IN (
+      SELECT ga3.group_code
+      FROM group_agents ga3
+      INNER JOIN agents a ON a.id = ga3.agent_id
+      WHERE (
+        CASE
+          WHEN length(regexp_replace(a.phone, '\\D', '', 'g')) >= 10
+            THEN right(regexp_replace(a.phone, '\\D', '', 'g'), 10)
+          ELSE regexp_replace(a.phone, '\\D', '', 'g')
+        END
+      ) = $1
+    )
     ORDER BY g.created_at DESC
   `,
-    [phoneDigits]
+    [key]
   );
-  return rows.map((r) => ({ ...r, times: parseTimes(r), agent_ids: parseAgentIds(r) }));
+  return rows.map(mapGroupRow);
 }
 
 async function getGroup(code) {
@@ -259,20 +650,48 @@ async function setGroupAgents(groupCode, agentIds) {
   }
 }
 
-async function addGroup(code, times, agentIds = []) {
-  await pool.query("INSERT INTO groups_table (code, times) VALUES ($1, $2::jsonb)", [
-    code,
-    JSON.stringify(times),
-  ]);
-  await setGroupAgents(code, agentIds);
+async function setGroupManagers(groupCode, managerIds) {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("DELETE FROM group_managers WHERE group_code = $1", [groupCode]);
+    for (const id of managerIds || []) {
+      const n = Number(id);
+      if (!Number.isFinite(n)) continue;
+      await client.query(
+        "INSERT INTO group_managers (group_code, manager_id) VALUES ($1, $2) ON CONFLICT (group_code, manager_id) DO NOTHING",
+        [groupCode, n]
+      );
+    }
+    await client.query("COMMIT");
+  } catch (e) {
+    await client.query("ROLLBACK");
+    throw e;
+  } finally {
+    client.release();
+  }
 }
 
-async function updateGroup(oldCode, newCode, times, agentIds) {
+async function addGroup(code, times, agentIds = [], managerIds = [], orgId = DEFAULT_ORG_ID) {
+  await pool.query("INSERT INTO groups_table (code, times, org_id) VALUES ($1, $2::jsonb, $3)", [
+    code,
+    JSON.stringify(times),
+    orgId,
+  ]);
+  await setGroupAgents(code, agentIds);
+  await setGroupManagers(code, managerIds);
+}
+
+async function updateGroup(oldCode, newCode, times, agentIds, managerIds) {
   const client = await pool.connect();
   try {
     await client.query("BEGIN");
     if (oldCode !== newCode) {
       await client.query("UPDATE group_agents SET group_code = $1 WHERE group_code = $2", [
+        newCode,
+        oldCode,
+      ]);
+      await client.query("UPDATE group_managers SET group_code = $1 WHERE group_code = $2", [
         newCode,
         oldCode,
       ]);
@@ -292,6 +711,9 @@ async function updateGroup(oldCode, newCode, times, agentIds) {
   if (agentIds !== undefined) {
     await setGroupAgents(newCode, agentIds);
   }
+  if (managerIds !== undefined) {
+    await setGroupManagers(newCode, managerIds);
+  }
 }
 
 async function deleteGroup(code) {
@@ -300,13 +722,23 @@ async function deleteGroup(code) {
 
 // Sessions
 async function createSession(group_code, slot, owner_phone, session_date) {
-  const { rows } = await pool.query(
-    `INSERT INTO sessions (group_code, slot, owner_phone, status, session_date)
-     VALUES ($1, $2, $3, 'started', $4)
-     RETURNING id`,
-    [group_code, slot, owner_phone, session_date]
-  );
-  return rows[0].id;
+  try {
+    const { rows } = await pool.query(
+      `INSERT INTO sessions (group_code, slot, owner_phone, status, session_date)
+       VALUES ($1, $2, $3, 'started', $4)
+       RETURNING id`,
+      [group_code, slot, owner_phone, session_date]
+    );
+    return rows[0].id;
+  } catch (err) {
+    if (err && err.code === "23505") {
+      const conflict = new Error("SESSION_CONFLICT");
+      conflict.code = "SESSION_CONFLICT";
+      conflict.constraint = err.constraint || "";
+      throw conflict;
+    }
+    throw err;
+  }
 }
 
 async function getActiveSession(owner_phone, session_date) {
@@ -316,6 +748,60 @@ async function getActiveSession(owner_phone, session_date) {
     [owner_phone, session_date]
   );
   return rows[0] || null;
+}
+
+/** Any started/receiving session for this WhatsApp number (last-10 match). */
+async function getAnyActiveSessionForOwner(ownerPhone) {
+  const key = phoneMatchKey(ownerPhone);
+  if (!key) return null;
+  const { rows } = await pool.query(
+    `SELECT * FROM sessions
+     WHERE status IN ('started','receiving')
+       AND (
+         CASE
+           WHEN length(regexp_replace(owner_phone, '\\D', '', 'g')) >= 10
+             THEN right(regexp_replace(owner_phone, '\\D', '', 'g'), 10)
+           ELSE regexp_replace(owner_phone, '\\D', '', 'g')
+         END
+       ) = $1
+     ORDER BY created_at DESC
+     LIMIT 1`,
+    [key]
+  );
+  return rows[0] || null;
+}
+
+function pickPhoneKey(phone) {
+  return phoneMatchKey(phone) || String(phone || "").trim();
+}
+
+async function setWhatsappPick(phone, groupCode) {
+  const key = pickPhoneKey(phone);
+  if (!key) return;
+  await pool.query(
+    `INSERT INTO whatsapp_picks (phone, group_code, updated_at)
+     VALUES ($1, $2, CURRENT_TIMESTAMP)
+     ON CONFLICT (phone) DO UPDATE
+       SET group_code = EXCLUDED.group_code,
+           updated_at = CURRENT_TIMESTAMP`,
+    [key, String(groupCode || "").toUpperCase()]
+  );
+}
+
+async function getWhatsappPick(phone) {
+  const key = pickPhoneKey(phone);
+  if (!key) return null;
+  const { rows } = await pool.query(
+    "SELECT phone, group_code, updated_at FROM whatsapp_picks WHERE phone = $1 LIMIT 1",
+    [key]
+  );
+  return rows[0] || null;
+}
+
+async function clearWhatsappPick(phone) {
+  const key = pickPhoneKey(phone);
+  if (!key) return;
+  await pool.query("DELETE FROM whatsapp_picks WHERE phone = $1", [key]);
 }
 
 async function getSessionByKey(group_code, slot, session_date) {
@@ -366,14 +852,15 @@ async function endSession(session_id, excel_path) {
   );
 }
 
-async function getSessions(date) {
-  let sql = "SELECT * FROM sessions";
+async function getSessions(date, orgId = null) {
+  let sql = "SELECT s.* FROM sessions s INNER JOIN groups_table g ON g.code = s.group_code WHERE 1=1";
   const params = [];
   if (date) {
-    sql += " WHERE session_date = $1";
     params.push(date);
+    sql += ` AND s.session_date = $${params.length}`;
   }
-  sql += " ORDER BY created_at DESC";
+  sql += orgFilter("g", orgId, params);
+  sql += " ORDER BY s.created_at DESC";
   const { rows } = await pool.query(sql, params);
   return rows;
 }
@@ -403,15 +890,41 @@ async function getSessionsByGroup(group_code) {
   return rows;
 }
 
-async function getSessionsByDate(session_date) {
+async function getSessionsByDate(session_date, orgId = null) {
+  const params = [session_date];
+  const filter = orgFilter("g", orgId, params);
   const { rows } = await pool.query(
-    "SELECT * FROM sessions WHERE session_date = $1 ORDER BY group_code ASC, slot ASC",
-    [session_date]
+    `SELECT s.* FROM sessions s INNER JOIN groups_table g ON g.code = s.group_code
+     WHERE s.session_date = $1${filter}
+     ORDER BY s.group_code ASC, s.slot ASC`,
+    params
   );
   return rows;
 }
 
 /** All sessions for one group on a calendar day (multiple slots possible). */
+async function getGroupStats(code, session_date) {
+  const { rows } = await pool.query(
+    `SELECT
+        COUNT(*)::int AS total_sessions,
+        COUNT(*) FILTER (WHERE status IN ('started','receiving'))::int AS active_sessions,
+        COUNT(*) FILTER (WHERE status = 'excel_ready')::int AS excel_ready,
+        COALESCE(SUM(message_count),0)::bigint AS total_messages
+     FROM sessions
+     WHERE group_code = $1 AND session_date = $2`,
+    [code, session_date]
+  );
+  const row = rows[0] || {};
+  return {
+    code,
+    date: session_date,
+    totalSessions: row.total_sessions || 0,
+    activeSessions: row.active_sessions || 0,
+    excelReady: row.excel_ready || 0,
+    totalMessages: Number(row.total_messages || 0),
+  };
+}
+
 async function getSessionsForGroupAndDate(group_code, session_date) {
   const { rows } = await pool.query(
     `SELECT * FROM sessions
@@ -422,19 +935,31 @@ async function getSessionsForGroupAndDate(group_code, session_date) {
   return rows;
 }
 
-async function getDashboardStats(session_date) {
-  const { rows: groupCount } = await pool.query("SELECT COUNT(*)::int AS count FROM groups_table");
-  const { rows: activeSessions } = await pool.query(
-    `SELECT COUNT(*)::int AS count FROM sessions WHERE session_date = $1 AND status IN ('started','receiving')`,
-    [session_date]
+async function getDashboardStats(session_date, orgId = null) {
+  const gParams = [];
+  const gWhere = orgId == null ? "" : "WHERE org_id = $1";
+  if (orgId != null) gParams.push(orgId);
+  const { rows: groupCount } = await pool.query(
+    `SELECT COUNT(*)::int AS count FROM groups_table ${gWhere}`,
+    gParams
   );
-  const { rows: endedToday } = await pool.query(
-    `SELECT COUNT(*)::int AS count FROM sessions WHERE session_date = $1 AND status = 'excel_ready'`,
-    [session_date]
-  );
+  const scoped = (extra) => {
+    const params = [session_date];
+    const filter = orgFilter("g", orgId, params);
+    return {
+      sql: `FROM sessions s INNER JOIN groups_table g ON g.code = s.group_code
+            WHERE s.session_date = $1${filter}${extra}`,
+      params,
+    };
+  };
+  const a = scoped(" AND s.status IN ('started','receiving')");
+  const { rows: activeSessions } = await pool.query(`SELECT COUNT(*)::int AS count ${a.sql}`, a.params);
+  const e = scoped(" AND s.status = 'excel_ready'");
+  const { rows: endedToday } = await pool.query(`SELECT COUNT(*)::int AS count ${e.sql}`, e.params);
+  const m = scoped("");
   const { rows: totalMessages } = await pool.query(
-    `SELECT COALESCE(SUM(message_count),0)::bigint AS count FROM sessions WHERE session_date = $1`,
-    [session_date]
+    `SELECT COALESCE(SUM(s.message_count),0)::bigint AS count ${m.sql}`,
+    m.params
   );
   return {
     totalGroups: groupCount[0].count,
@@ -503,39 +1028,233 @@ async function agentCanAccessGroup(agentId, groupCode) {
   return rows.length > 0;
 }
 
-// Agents
-async function listAgents() {
+async function managerCanAccessGroup(managerId, groupCode) {
   const { rows } = await pool.query(
-    "SELECT id, phone, created_at FROM agents ORDER BY id ASC"
+    "SELECT 1 FROM group_managers WHERE manager_id = $1 AND group_code = $2 LIMIT 1",
+    [managerId, groupCode]
+  );
+  return rows.length > 0;
+}
+
+async function getDashboardStatsForManager(managerId, session_date) {
+  const { rows: groupCount } = await pool.query(
+    "SELECT COUNT(*)::int AS count FROM group_managers WHERE manager_id = $1",
+    [managerId]
+  );
+  const { rows: activeSessions } = await pool.query(
+    `SELECT COUNT(*)::int AS count FROM sessions s
+     INNER JOIN group_managers gm ON gm.group_code = s.group_code AND gm.manager_id = $1
+     WHERE s.session_date = $2 AND s.status IN ('started','receiving')`,
+    [managerId, session_date]
+  );
+  const { rows: endedToday } = await pool.query(
+    `SELECT COUNT(*)::int AS count FROM sessions s
+     INNER JOIN group_managers gm ON gm.group_code = s.group_code AND gm.manager_id = $1
+     WHERE s.session_date = $2 AND s.status = 'excel_ready'`,
+    [managerId, session_date]
+  );
+  const { rows: totalMessages } = await pool.query(
+    `SELECT COALESCE(SUM(s.message_count),0)::bigint AS count FROM sessions s
+     INNER JOIN group_managers gm ON gm.group_code = s.group_code AND gm.manager_id = $1
+     WHERE s.session_date = $2`,
+    [managerId, session_date]
+  );
+  return {
+    totalGroups: groupCount[0].count,
+    activeSessions: activeSessions[0].count,
+    endedToday: endedToday[0].count,
+    totalMessagesToday: Number(totalMessages[0].count),
+  };
+}
+
+async function getSessionsForManager(managerId, date) {
+  if (date) {
+    const { rows } = await pool.query(
+      `SELECT s.* FROM sessions s
+       INNER JOIN group_managers gm ON gm.group_code = s.group_code AND gm.manager_id = $1
+       WHERE s.session_date = $2::date
+       ORDER BY s.created_at DESC`,
+      [managerId, date]
+    );
+    return rows;
+  }
+  const { rows } = await pool.query(
+    `SELECT s.* FROM sessions s
+     INNER JOIN group_managers gm ON gm.group_code = s.group_code AND gm.manager_id = $1
+     ORDER BY s.created_at DESC`,
+    [managerId]
   );
   return rows;
 }
 
-async function createAgent(phone, passwordHash) {
+/** Daily excel_ready / ended counts for charts; optionally scoped by agent or manager. */
+/** SQL fragment (starting with AND) limiting sessions `s` to the caller's scope. */
+function sessionScopeSql({ agentId = null, managerId = null, orgId = null } = {}, params) {
+  if (agentId != null) {
+    params.push(agentId);
+    return `AND EXISTS (SELECT 1 FROM group_agents ga
+      WHERE ga.group_code = s.group_code AND ga.agent_id = $${params.length})`;
+  }
+  if (managerId != null) {
+    params.push(managerId);
+    return `AND EXISTS (SELECT 1 FROM group_managers gm
+      WHERE gm.group_code = s.group_code AND gm.manager_id = $${params.length})`;
+  }
+  if (orgId != null) {
+    params.push(orgId);
+    return `AND EXISTS (SELECT 1 FROM groups_table gt
+      WHERE gt.code = s.group_code AND gt.org_id = $${params.length})`;
+  }
+  return "";
+}
+
+async function getDashboardSeries(days = 7, scope = {}) {
+  const n = Math.min(Math.max(Number(days) || 7, 1), 30);
+  const params = [n];
+  const scopeFilter = sessionScopeSql(scope, params);
   const { rows } = await pool.query(
-    "INSERT INTO agents (phone, password_hash) VALUES ($1, $2) RETURNING id, phone, created_at",
-    [phone, passwordHash]
+    `
+    WITH days AS (
+      SELECT ((NOW() AT TIME ZONE 'Asia/Kolkata')::date - (gs.i || ' days')::interval)::date AS d
+      FROM generate_series(0, $1::int - 1) AS gs(i)
+    )
+    SELECT days.d::text AS date,
+      COALESCE(SUM(CASE WHEN s.status = 'excel_ready' THEN 1 ELSE 0 END), 0)::int AS excel_ready,
+      COALESCE(SUM(CASE WHEN s.status IN ('started','receiving') THEN 1 ELSE 0 END), 0)::int AS active,
+      COALESCE(SUM(s.message_count), 0)::bigint AS messages
+    FROM days
+    LEFT JOIN sessions s ON s.session_date = days.d ${scopeFilter}
+    GROUP BY days.d
+    ORDER BY days.d ASC
+  `,
+    params
+  );
+  return rows.map((r) => ({
+    date: r.date,
+    excel_ready: Number(r.excel_ready),
+    active: Number(r.active),
+    messages: Number(r.messages),
+  }));
+}
+
+async function getTodayStatusMix(scope = {}) {
+  const session_date = (
+    await pool.query(`SELECT (NOW() AT TIME ZONE 'Asia/Kolkata')::date::text AS d`)
+  ).rows[0].d;
+  const params = [session_date];
+  const scopeFilter = sessionScopeSql(scope, params);
+  const { rows } = await pool.query(
+    `
+    SELECT s.status, COUNT(*)::int AS count
+    FROM sessions s
+    WHERE s.session_date = $1::date ${scopeFilter}
+    GROUP BY s.status
+  `,
+    params
+  );
+  const mix = { idle: 0, started: 0, receiving: 0, ended: 0, excel_ready: 0 };
+  for (const r of rows) {
+    if (Object.prototype.hasOwnProperty.call(mix, r.status)) mix[r.status] = r.count;
+  }
+  return { date: session_date, ...mix, active: (mix.started || 0) + (mix.receiving || 0) };
+}
+
+async function getMessagesByGroup(session_date, scope = {}) {
+  const params = [session_date];
+  const scopeFilter = sessionScopeSql(scope, params);
+  const { rows } = await pool.query(
+    `
+    SELECT s.group_code AS code,
+      COALESCE(SUM(s.message_count), 0)::bigint AS messages,
+      COUNT(*)::int AS sessions,
+      COALESCE(SUM(CASE WHEN s.status = 'excel_ready' THEN 1 ELSE 0 END), 0)::int AS excel_ready
+    FROM sessions s
+    WHERE s.session_date = $1::date ${scopeFilter}
+    GROUP BY s.group_code
+    ORDER BY messages DESC, s.group_code ASC
+  `,
+    params
+  );
+  return rows.map((r) => ({
+    code: r.code,
+    messages: Number(r.messages),
+    sessions: Number(r.sessions),
+    excel_ready: Number(r.excel_ready),
+  }));
+}
+
+async function managersCanEditGroups(orgId = DEFAULT_ORG_ID) {
+  const { rows } = await pool.query(
+    "SELECT managers_can_edit_groups FROM organizations WHERE id = $1",
+    [orgId]
+  );
+  return Boolean(rows[0]?.managers_can_edit_groups);
+}
+
+async function setManagersCanEditGroups(orgId, enabled) {
+  await pool.query("UPDATE organizations SET managers_can_edit_groups = $1 WHERE id = $2", [
+    Boolean(enabled),
+    orgId,
+  ]);
+}
+
+// Agents
+async function listAgents(orgId = null) {
+  const params = [];
+  const where = orgId == null ? "" : "WHERE org_id = $1";
+  if (orgId != null) params.push(orgId);
+  const { rows } = await pool.query(
+    `SELECT id, phone, username, org_id, created_at FROM agents ${where} ORDER BY id ASC`,
+    params
+  );
+  return rows;
+}
+
+async function createAgent(phone, passwordHash, username, orgId = DEFAULT_ORG_ID) {
+  const { rows } = await pool.query(
+    "INSERT INTO agents (phone, password_hash, username, org_id) VALUES ($1, $2, $3, $4) RETURNING id, phone, username, org_id, created_at",
+    [phone, passwordHash, username, orgId]
   );
   return rows[0];
 }
 
 async function getAgentById(id) {
-  const { rows } = await pool.query("SELECT id, phone, created_at FROM agents WHERE id = $1", [id]);
+  const { rows } = await pool.query(
+    "SELECT id, phone, username, org_id, created_at FROM agents WHERE id = $1",
+    [id]
+  );
+  return rows[0] || null;
+}
+
+async function getAgentByUsername(username) {
+  const key = String(username || "")
+    .trim()
+    .toLowerCase();
+  if (!key) return null;
+  const { rows } = await pool.query(
+    "SELECT * FROM agents WHERE LOWER(username) = $1 LIMIT 1",
+    [key]
+  );
   return rows[0] || null;
 }
 
 async function getAgentByPhoneDigits(phoneDigits) {
+  const key = phoneMatchKey(phoneDigits);
+  if (!key) return null;
   const { rows } = await pool.query(
-    "SELECT * FROM agents WHERE regexp_replace(phone, '\\D', '', 'g') = $1 LIMIT 1",
-    [phoneDigits]
+    `SELECT * FROM agents WHERE (${PHONE_MATCH_SQL}) = $1 ORDER BY id ASC`,
+    [key]
   );
+  if (rows.length > 1) {
+    console.warn("Multiple agents share the same last-10 phone digits:", key);
+  }
   return rows[0] || null;
 }
 
 async function getAgentBySessionToken(token) {
   if (!token) return null;
   const { rows } = await pool.query(
-    "SELECT id, phone, created_at FROM agents WHERE session_token = $1 LIMIT 1",
+    "SELECT id, phone, username, org_id, created_at FROM agents WHERE session_token = $1 LIMIT 1",
     [token]
   );
   return rows[0] || null;
@@ -565,6 +1284,92 @@ async function deleteAgent(id) {
   await pool.query("DELETE FROM agents WHERE id = $1", [id]);
 }
 
+// Managers
+async function listManagers(orgId = null) {
+  const params = [];
+  const where = orgId == null ? "" : "WHERE org_id = $1";
+  if (orgId != null) params.push(orgId);
+  const { rows } = await pool.query(
+    `SELECT id, phone, username, org_id, created_at FROM managers ${where} ORDER BY id ASC`,
+    params
+  );
+  return rows;
+}
+
+async function createManager(phone, passwordHash, username, orgId = DEFAULT_ORG_ID) {
+  const { rows } = await pool.query(
+    "INSERT INTO managers (phone, password_hash, username, org_id) VALUES ($1, $2, $3, $4) RETURNING id, phone, username, org_id, created_at",
+    [phone, passwordHash, username, orgId]
+  );
+  return rows[0];
+}
+
+async function getManagerById(id) {
+  const { rows } = await pool.query(
+    "SELECT id, phone, username, org_id, created_at FROM managers WHERE id = $1",
+    [id]
+  );
+  return rows[0] || null;
+}
+
+async function getManagerByUsername(username) {
+  const key = String(username || "")
+    .trim()
+    .toLowerCase();
+  if (!key) return null;
+  const { rows } = await pool.query(
+    "SELECT * FROM managers WHERE LOWER(username) = $1 LIMIT 1",
+    [key]
+  );
+  return rows[0] || null;
+}
+
+async function getManagerByPhoneDigits(phoneDigits) {
+  const key = phoneMatchKey(phoneDigits);
+  if (!key) return null;
+  const { rows } = await pool.query(
+    `SELECT * FROM managers WHERE (${PHONE_MATCH_SQL}) = $1 ORDER BY id ASC`,
+    [key]
+  );
+  if (rows.length > 1) {
+    console.warn("Multiple managers share the same last-10 phone digits:", key);
+  }
+  return rows[0] || null;
+}
+
+async function getManagerBySessionToken(token) {
+  if (!token) return null;
+  const { rows } = await pool.query(
+    "SELECT id, phone, username, org_id, created_at FROM managers WHERE session_token = $1 LIMIT 1",
+    [token]
+  );
+  return rows[0] || null;
+}
+
+async function getManagerWithHash(id) {
+  const { rows } = await pool.query("SELECT * FROM managers WHERE id = $1", [id]);
+  return rows[0] || null;
+}
+
+async function setManagerSessionToken(managerId, token) {
+  await pool.query("UPDATE managers SET session_token = $1 WHERE id = $2", [token, managerId]);
+}
+
+async function clearManagerSessionToken(managerId) {
+  await pool.query("UPDATE managers SET session_token = NULL WHERE id = $1", [managerId]);
+}
+
+async function updateManagerPassword(managerId, passwordHash) {
+  await pool.query(
+    "UPDATE managers SET password_hash = $1, session_token = NULL WHERE id = $2",
+    [passwordHash, managerId]
+  );
+}
+
+async function deleteManager(id) {
+  await pool.query("DELETE FROM managers WHERE id = $1", [id]);
+}
+
 // Settings
 async function getSetting(key) {
   const { rows } = await pool.query("SELECT value FROM settings WHERE key = $1", [key]);
@@ -584,11 +1389,384 @@ async function resetDatabase() {
   const conn = await pool.connect();
   try {
     await conn.query(
-      "TRUNCATE messages, sessions, group_agents, agents, groups_table RESTART IDENTITY CASCADE"
+      "TRUNCATE messages, sessions, group_managers, group_agents, managers, agents, groups_table RESTART IDENTITY CASCADE"
     );
   } finally {
     conn.release();
   }
+}
+
+/** Session ids + bill paths of an org, so callers can delete files before resetOrgData. */
+async function getOrgSessionFiles(orgId) {
+  const { rows } = await pool.query(
+    `SELECT s.id, s.group_code, s.session_date::text AS session_date, s.slot,
+       s.bill_image_path, s.excel_path
+     FROM sessions s INNER JOIN groups_table g ON g.code = s.group_code
+     WHERE g.org_id = $1`,
+    [orgId]
+  );
+  return rows;
+}
+
+async function resetOrgData(orgId) {
+  const conn = await pool.connect();
+  try {
+    await conn.query("BEGIN");
+    await conn.query("DELETE FROM groups_table WHERE org_id = $1", [orgId]);
+    await conn.query("DELETE FROM agents WHERE org_id = $1", [orgId]);
+    await conn.query("DELETE FROM managers WHERE org_id = $1", [orgId]);
+    await conn.query("UPDATE organizations SET managers_can_edit_groups = FALSE WHERE id = $1", [
+      orgId,
+    ]);
+    await conn.query("COMMIT");
+  } catch (err) {
+    await conn.query("ROLLBACK");
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+// Organizations
+async function getOrganization(id) {
+  const { rows } = await pool.query(
+    `SELECT o.*, p.name AS plan_name, p.message_limit, p.max_groups, p.max_agents,
+       p.price_monthly, p.currency
+     FROM organizations o LEFT JOIN plans p ON p.id = o.plan_id
+     WHERE o.id = $1`,
+    [id]
+  );
+  return rows[0] || null;
+}
+
+async function listOrganizationsWithUsage() {
+  const { rows } = await pool.query(`
+    WITH month_start AS (
+      SELECT date_trunc('month', (NOW() AT TIME ZONE 'Asia/Kolkata'))::date AS d
+    )
+    SELECT o.id, o.name, o.slug, o.status, o.plan_id, o.created_at,
+      p.name AS plan_name, p.message_limit, p.price_monthly, p.currency,
+      (SELECT COUNT(*)::int FROM groups_table g WHERE g.org_id = o.id) AS groups,
+      (SELECT COUNT(*)::int FROM agents a WHERE a.org_id = o.id) AS agents,
+      (SELECT COUNT(*)::int FROM managers m WHERE m.org_id = o.id) AS managers,
+      (SELECT COALESCE(SUM(s.message_count),0)::bigint FROM sessions s
+         INNER JOIN groups_table g ON g.code = s.group_code
+         WHERE g.org_id = o.id) AS messages_total,
+      (SELECT COALESCE(SUM(s.message_count),0)::bigint FROM sessions s
+         INNER JOIN groups_table g ON g.code = s.group_code
+         WHERE g.org_id = o.id AND s.session_date >= (SELECT d FROM month_start)) AS messages_month,
+      (SELECT ta.username FROM tenant_admins ta WHERE ta.org_id = o.id ORDER BY ta.id LIMIT 1)
+        AS admin_username
+    FROM organizations o
+    LEFT JOIN plans p ON p.id = o.plan_id
+    ORDER BY o.id ASC
+  `);
+  return rows.map((r) => ({
+    ...r,
+    messages_total: Number(r.messages_total),
+    messages_month: Number(r.messages_month),
+  }));
+}
+
+async function createOrganization({ name, slug, planId = null }) {
+  const { rows } = await pool.query(
+    `INSERT INTO organizations (name, slug, plan_id) VALUES ($1, $2, $3) RETURNING *`,
+    [name, slug, planId]
+  );
+  return rows[0];
+}
+
+async function updateOrganization(id, { name, status, planId }) {
+  const sets = [];
+  const params = [];
+  if (name !== undefined) {
+    params.push(name);
+    sets.push(`name = $${params.length}`);
+  }
+  if (status !== undefined) {
+    params.push(status);
+    sets.push(`status = $${params.length}`);
+  }
+  if (planId !== undefined) {
+    params.push(planId);
+    sets.push(`plan_id = $${params.length}`);
+  }
+  if (!sets.length) return getOrganization(id);
+  params.push(id);
+  await pool.query(`UPDATE organizations SET ${sets.join(", ")} WHERE id = $${params.length}`, params);
+  return getOrganization(id);
+}
+
+async function deleteOrganization(id) {
+  await pool.query("DELETE FROM organizations WHERE id = $1", [id]);
+}
+
+async function getOrgUsage(orgId) {
+  const { rows } = await pool.query(
+    `SELECT
+       (SELECT COUNT(*)::int FROM groups_table WHERE org_id = $1) AS groups,
+       (SELECT COUNT(*)::int FROM agents WHERE org_id = $1) AS agents,
+       (SELECT COUNT(*)::int FROM managers WHERE org_id = $1) AS managers,
+       (SELECT COALESCE(SUM(s.message_count),0)::bigint FROM sessions s
+          INNER JOIN groups_table g ON g.code = s.group_code
+          WHERE g.org_id = $1
+            AND s.session_date >= date_trunc('month', (NOW() AT TIME ZONE 'Asia/Kolkata'))::date
+       ) AS messages_month,
+       (SELECT COALESCE(SUM(s.message_count),0)::bigint FROM sessions s
+          INNER JOIN groups_table g ON g.code = s.group_code
+          WHERE g.org_id = $1) AS messages_total`,
+    [orgId]
+  );
+  const r = rows[0];
+  return {
+    groups: r.groups,
+    agents: r.agents,
+    managers: r.managers,
+    messages_month: Number(r.messages_month),
+    messages_total: Number(r.messages_total),
+  };
+}
+
+async function getGroupOrgId(code) {
+  const { rows } = await pool.query("SELECT org_id FROM groups_table WHERE code = $1", [code]);
+  return rows[0]?.org_id ?? null;
+}
+
+// Tenant admins
+async function getTenantAdminByLogin(identifier) {
+  const raw = String(identifier || "").trim();
+  if (!raw) return null;
+  const { rows } = await pool.query(
+    "SELECT * FROM tenant_admins WHERE LOWER(username) = $1 ORDER BY id LIMIT 1",
+    [raw.toLowerCase()]
+  );
+  if (rows[0]) return rows[0];
+  const key = phoneMatchKey(raw);
+  if (!key) return null;
+  const { rows: byPhone } = await pool.query(
+    `SELECT * FROM tenant_admins
+     WHERE phone <> '' AND (${PHONE_MATCH_SQL}) = $1
+     ORDER BY id LIMIT 1`,
+    [key]
+  );
+  return byPhone[0] || null;
+}
+
+async function getTenantAdminByUsername(username) {
+  const { rows } = await pool.query(
+    "SELECT * FROM tenant_admins WHERE LOWER(username) = $1 LIMIT 1",
+    [String(username || "").trim().toLowerCase()]
+  );
+  return rows[0] || null;
+}
+
+async function getTenantAdminBySessionToken(token) {
+  if (!token) return null;
+  const { rows } = await pool.query(
+    "SELECT * FROM tenant_admins WHERE session_token = $1 LIMIT 1",
+    [token]
+  );
+  return rows[0] || null;
+}
+
+async function getPrimaryTenantAdmin(orgId) {
+  const { rows } = await pool.query(
+    "SELECT * FROM tenant_admins WHERE org_id = $1 ORDER BY id LIMIT 1",
+    [orgId]
+  );
+  return rows[0] || null;
+}
+
+async function createTenantAdmin(orgId, username, phone, passwordHash) {
+  const { rows } = await pool.query(
+    `INSERT INTO tenant_admins (org_id, username, phone, password_hash)
+     VALUES ($1, $2, $3, $4) RETURNING id, org_id, username, phone, created_at`,
+    [orgId, String(username).toLowerCase(), phone || "", passwordHash]
+  );
+  return rows[0];
+}
+
+async function updateTenantAdmin(id, { username, phone, passwordHash, sessionToken }) {
+  const sets = [];
+  const params = [];
+  const add = (col, v) => {
+    params.push(v);
+    sets.push(`${col} = $${params.length}`);
+  };
+  if (username !== undefined) add("username", String(username).toLowerCase());
+  if (phone !== undefined) add("phone", phone);
+  if (passwordHash !== undefined) add("password_hash", passwordHash);
+  if (sessionToken !== undefined) add("session_token", sessionToken);
+  if (!sets.length) return;
+  params.push(id);
+  await pool.query(`UPDATE tenant_admins SET ${sets.join(", ")} WHERE id = $${params.length}`, params);
+}
+
+async function getTenantAdminByPhoneDigits(phoneDigits) {
+  const key = phoneMatchKey(phoneDigits);
+  if (!key) return null;
+  const { rows } = await pool.query(
+    `SELECT * FROM tenant_admins WHERE phone <> '' AND (${PHONE_MATCH_SQL}) = $1 ORDER BY id ASC`,
+    [key]
+  );
+  return rows[0] || null;
+}
+
+// Super admins
+async function getSuperAdminByUsername(username) {
+  const { rows } = await pool.query(
+    "SELECT * FROM super_admins WHERE LOWER(username) = $1 LIMIT 1",
+    [String(username || "").trim().toLowerCase()]
+  );
+  return rows[0] || null;
+}
+
+async function getSuperAdminWithHash(id) {
+  const { rows } = await pool.query("SELECT * FROM super_admins WHERE id = $1 LIMIT 1", [id]);
+  return rows[0] || null;
+}
+
+async function updateSuperAdminCredentials(id, { username, passwordHash, sessionToken }) {
+  const sets = [];
+  const params = [];
+  const add = (col, v) => {
+    params.push(v);
+    sets.push(`${col} = $${params.length}`);
+  };
+  if (username !== undefined) add("username", String(username).toLowerCase());
+  if (passwordHash !== undefined) add("password_hash", passwordHash);
+  if (sessionToken !== undefined) add("session_token", sessionToken);
+  if (!sets.length) return;
+  params.push(id);
+  await pool.query(`UPDATE super_admins SET ${sets.join(", ")} WHERE id = $${params.length}`, params);
+}
+
+async function getSuperAdminBySessionToken(token) {
+  if (!token) return null;
+  const { rows } = await pool.query(
+    "SELECT id, username FROM super_admins WHERE session_token = $1 LIMIT 1",
+    [token]
+  );
+  return rows[0] || null;
+}
+
+async function setSuperAdminSessionToken(id, token) {
+  await pool.query("UPDATE super_admins SET session_token = $1 WHERE id = $2", [token, id]);
+}
+
+async function createImpersonationToken(token, orgId, superAdminId, ttlMinutes = 120) {
+  await pool.query("DELETE FROM impersonation_tokens WHERE expires_at < NOW()");
+  await pool.query(
+    `INSERT INTO impersonation_tokens (token, org_id, super_admin_id, expires_at)
+     VALUES ($1, $2, $3, NOW() + ($4 || ' minutes')::interval)`,
+    [token, orgId, superAdminId, String(ttlMinutes)]
+  );
+}
+
+async function getImpersonation(token) {
+  if (!token) return null;
+  const { rows } = await pool.query(
+    `SELECT it.org_id, it.super_admin_id, o.name AS org_name, o.status
+     FROM impersonation_tokens it INNER JOIN organizations o ON o.id = it.org_id
+     WHERE it.token = $1 AND it.expires_at > NOW() LIMIT 1`,
+    [token]
+  );
+  return rows[0] || null;
+}
+
+async function deleteImpersonationToken(token) {
+  await pool.query("DELETE FROM impersonation_tokens WHERE token = $1", [token]);
+}
+
+// Plans
+function mapPlan(r) {
+  return {
+    ...r,
+    price_monthly: Number(r.price_monthly),
+    features: String(r.features || "")
+      .split("\n")
+      .map((s) => s.trim())
+      .filter(Boolean),
+  };
+}
+
+async function listPlans({ publicOnly = false } = {}) {
+  const where = publicOnly ? "WHERE is_public = TRUE AND active = TRUE" : "";
+  const { rows } = await pool.query(
+    `SELECT * FROM plans ${where} ORDER BY sort_order ASC, id ASC`
+  );
+  return rows.map(mapPlan);
+}
+
+async function getPlan(id) {
+  const { rows } = await pool.query("SELECT * FROM plans WHERE id = $1", [id]);
+  return rows[0] ? mapPlan(rows[0]) : null;
+}
+
+const PLAN_COLUMNS = [
+  "name",
+  "price_monthly",
+  "currency",
+  "message_limit",
+  "max_groups",
+  "max_agents",
+  "features",
+  "is_public",
+  "sort_order",
+  "active",
+];
+
+async function createPlan(data) {
+  const cols = PLAN_COLUMNS.filter((c) => data[c] !== undefined);
+  const params = cols.map((c) => data[c]);
+  const { rows } = await pool.query(
+    `INSERT INTO plans (${cols.join(", ")}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(", ")})
+     RETURNING *`,
+    params
+  );
+  return mapPlan(rows[0]);
+}
+
+async function updatePlan(id, data) {
+  const cols = PLAN_COLUMNS.filter((c) => data[c] !== undefined);
+  if (!cols.length) return getPlan(id);
+  const params = cols.map((c) => data[c]);
+  params.push(id);
+  const { rows } = await pool.query(
+    `UPDATE plans SET ${cols.map((c, i) => `${c} = $${i + 1}`).join(", ")}
+     WHERE id = $${params.length} RETURNING *`,
+    params
+  );
+  return rows[0] ? mapPlan(rows[0]) : null;
+}
+
+async function deletePlan(id) {
+  await pool.query("DELETE FROM plans WHERE id = $1", [id]);
+}
+
+async function getPlatformOverview() {
+  const { rows } = await pool.query(`
+    SELECT
+      (SELECT COUNT(*)::int FROM organizations) AS orgs,
+      (SELECT COUNT(*)::int FROM organizations WHERE status = 'active') AS active_orgs,
+      (SELECT COUNT(*)::int FROM groups_table) AS groups,
+      (SELECT COUNT(*)::int FROM agents) AS agents,
+      (SELECT COUNT(*)::int FROM managers) AS managers,
+      (SELECT COUNT(*)::int FROM sessions) AS sessions,
+      (SELECT COALESCE(SUM(message_count),0)::bigint FROM sessions) AS messages_total,
+      (SELECT COALESCE(SUM(message_count),0)::bigint FROM sessions
+         WHERE session_date = (NOW() AT TIME ZONE 'Asia/Kolkata')::date) AS messages_today,
+      (SELECT COALESCE(SUM(message_count),0)::bigint FROM sessions
+         WHERE session_date >= date_trunc('month', (NOW() AT TIME ZONE 'Asia/Kolkata'))::date)
+        AS messages_month
+  `);
+  const r = rows[0];
+  return {
+    ...r,
+    messages_total: Number(r.messages_total),
+    messages_today: Number(r.messages_today),
+    messages_month: Number(r.messages_month),
+  };
 }
 
 module.exports = {
@@ -597,14 +1775,20 @@ module.exports = {
   initTables,
   getGroups,
   getGroupsForAgent,
+  getGroupsForManager,
   getGroupsForWhatsappPhone,
   getGroup,
   addGroup,
   updateGroup,
   deleteGroup,
   setGroupAgents,
+  setGroupManagers,
   createSession,
   getActiveSession,
+  getAnyActiveSessionForOwner,
+  setWhatsappPick,
+  getWhatsappPick,
+  clearWhatsappPick,
   getSessionByKey,
   getSessionById,
   setSessionBillImagePath,
@@ -616,14 +1800,23 @@ module.exports = {
   getTodaySessionForGroup,
   getDashboardStats,
   getDashboardStatsForAgent,
+  getDashboardStatsForManager,
   getSessionsForAgent,
+  getSessionsForManager,
   agentCanAccessGroup,
+  managerCanAccessGroup,
+  managersCanEditGroups,
+  getDashboardSeries,
+  getTodayStatusMix,
+  getMessagesByGroup,
   getSessionsByGroup,
   getSessionsByDate,
   getSessionsForGroupAndDate,
+  getGroupStats,
   listAgents,
   createAgent,
   getAgentById,
+  getAgentByUsername,
   getAgentByPhoneDigits,
   getAgentBySessionToken,
   getAgentWithHash,
@@ -631,8 +1824,53 @@ module.exports = {
   clearAgentSessionToken,
   updateAgentPassword,
   deleteAgent,
+  listManagers,
+  createManager,
+  getManagerById,
+  getManagerByUsername,
+  getManagerByPhoneDigits,
+  getManagerBySessionToken,
+  getManagerWithHash,
+  setManagerSessionToken,
+  clearManagerSessionToken,
+  updateManagerPassword,
+  deleteManager,
   getSetting,
   setSetting,
   resetDatabase,
+  DEFAULT_ORG_ID,
+  groupInOrg,
+  filterIdsInOrg,
+  setManagersCanEditGroups,
+  getOrgSessionFiles,
+  resetOrgData,
+  getOrganization,
+  listOrganizationsWithUsage,
+  createOrganization,
+  updateOrganization,
+  deleteOrganization,
+  getOrgUsage,
+  getGroupOrgId,
+  getTenantAdminByLogin,
+  getTenantAdminByUsername,
+  getTenantAdminByPhoneDigits,
+  getTenantAdminBySessionToken,
+  getPrimaryTenantAdmin,
+  createTenantAdmin,
+  updateTenantAdmin,
+  getSuperAdminByUsername,
+  getSuperAdminWithHash,
+  updateSuperAdminCredentials,
+  getSuperAdminBySessionToken,
+  setSuperAdminSessionToken,
+  createImpersonationToken,
+  getImpersonation,
+  deleteImpersonationToken,
+  listPlans,
+  getPlan,
+  createPlan,
+  updatePlan,
+  deletePlan,
+  getPlatformOverview,
 };
 

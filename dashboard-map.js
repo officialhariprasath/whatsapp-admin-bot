@@ -154,9 +154,63 @@ function buildSlotProgress(groups, sessions, { nowHour, nowMinute = 0 } = {}) {
     });
 }
 
+/**
+ * Grid for the dashboard: one row per group, one column per time slot, with message totals.
+ * Cell state: done | live | overdue | upcoming | na (group not scheduled for that slot).
+ */
+function buildSlotGrid(groups, sessions, { nowHour, nowMinute = 0 } = {}) {
+  const nowMinutes = Number(nowHour) * 60 + (Number(nowMinute) || 0);
+  const latest = new Map();
+  for (const s of sessions || []) {
+    const key = `${s.group_code}\u0000${s.slot}`;
+    const prev = latest.get(key);
+    if (!prev || isActiveStatus(s.status) || (!isActiveStatus(prev.status) && s.id > prev.id)) {
+      latest.set(key, s);
+    }
+  }
+
+  const slotNames = new Set();
+  for (const g of groups || []) for (const t of Array.isArray(g.times) ? g.times : []) slotNames.add(t);
+  const slots = [...slotNames]
+    .sort((a, b) => (slotHour(a) ?? 99) - (slotHour(b) ?? 99) || String(a).localeCompare(String(b)))
+    .map((slot) => ({ slot, hour: slotHour(slot), scheduled: 0, done: 0, live: 0, messages: 0 }));
+  const slotByName = new Map(slots.map((s) => [s.slot, s]));
+
+  const rows = [...(groups || [])]
+    .sort((a, b) => String(a.code).localeCompare(String(b.code)))
+    .map((g) => {
+      const times = new Set(Array.isArray(g.times) ? g.times : []);
+      const cells = {};
+      let total = 0;
+      for (const col of slots) {
+        if (!times.has(col.slot)) {
+          cells[col.slot] = { state: "na", messages: 0 };
+          continue;
+        }
+        const s = latest.get(`${g.code}\u0000${col.slot}`);
+        const messages = s ? Number(s.message_count) || 0 : 0;
+        let state;
+        if (s && isActiveStatus(s.status)) state = "live";
+        else if (s && DONE_STATUSES.has(s.status)) state = "done";
+        else if (col.hour != null && nowMinutes >= col.hour * 60 + OVERDUE_GRACE_MINUTES) state = "overdue";
+        else state = "upcoming";
+        cells[col.slot] = { state, messages };
+        col.scheduled += 1;
+        col.messages += messages;
+        total += messages;
+        if (state === "live") col.live += 1;
+        if (state === "done") col.done += 1;
+      }
+      return { code: g.code, cells, total };
+    });
+
+  return { slots, rows, totalMessages: rows.reduce((n, r) => n + r.total, 0) };
+}
+
 module.exports = {
   slotHour,
   buildSlotProgress,
+  buildSlotGrid,
   ACTIVE_STATUSES,
   isActiveStatus,
   pickPrimarySession,

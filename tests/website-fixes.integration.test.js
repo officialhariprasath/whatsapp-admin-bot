@@ -127,4 +127,17 @@ describe("dashboard multi-slot sessions", () => {
     assert.ok(three.liveCodes.includes(groupCode));
     assert.ok(Number.isInteger(body.nowHour));
   });
+
+  it("analytics slotGrid has a row for the test group with live 3PM and done 1PM", async () => {
+    const { res, body } = await json("/api/dashboard/analytics?days=7", {
+      headers: { "x-auth-token": token },
+    });
+    assert.equal(res.status, 200);
+    assert.ok(body.slotGrid && Array.isArray(body.slotGrid.rows));
+    const row = body.slotGrid.rows.find((r) => r.code === groupCode);
+    assert.ok(row, "grid should include the test group");
+    assert.equal(row.cells["1PM"].state, "done");
+    assert.equal(row.cells["3PM"].state, "live");
+    assert.equal(typeof body.slotGrid.totalMessages, "number");
+  });
 });

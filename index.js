@@ -30,7 +30,12 @@ const {
   loginIdentifier,
 } = require("./identity");
 const { todayIndia, hourInTimeZone, minuteInTimeZone, DEFAULT_TZ } = require("./time");
-const { buildDashboardGroupRow, flattenMasterReportRows, buildSlotProgress } = require("./dashboard-map");
+const {
+  buildDashboardGroupRow,
+  flattenMasterReportRows,
+  buildSlotProgress,
+  buildSlotGrid,
+} = require("./dashboard-map");
 const WHATSAPP_DENIED =
   "This WhatsApp number is not registered. Ask an admin to add you as an agent.";
 const whatsappOutbox = [];
@@ -1205,7 +1210,8 @@ app.get("/api/dashboard/analytics", resolveUser, async (req, res) => {
     const nowHour = date === todayStr ? hourInTimeZone(DEFAULT_TZ) : date < todayStr ? 24 : -1;
     const nowMinute = date === todayStr ? minuteInTimeZone(DEFAULT_TZ) : 0;
     const slotProgress = buildSlotProgress(groups, sessions, { nowHour, nowMinute });
-    res.json({ byGroup, series, slotProgress, nowHour, date });
+    const slotGrid = buildSlotGrid(groups, sessions, { nowHour, nowMinute });
+    res.json({ byGroup, series, slotProgress, slotGrid, nowHour, date });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

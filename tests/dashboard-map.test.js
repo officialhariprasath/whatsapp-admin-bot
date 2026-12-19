@@ -5,8 +5,76 @@ const {
   buildDashboardGroupRow,
   flattenMasterReportRows,
   buildSlotProgress,
+  buildSlotGrid,
   slotHour,
 } = require("../dashboard-map");
+
+describe("buildSlotGrid", () => {
+  const groups = [
+    { code: "B", times: ["1PM", "3PM"] },
+    { code: "A", times: ["1PM", "8PM"] },
+  ];
+  const sessions = [
+    { id: 1, group_code: "A", slot: "1PM", status: "excel_ready", message_count: 40 },
+    { id: 2, group_code: "B", slot: "1PM", status: "receiving", message_count: 12 },
+    { id: 3, group_code: "B", slot: "1PM", status: "ended", message_count: 5 },
+  ];
+
+  it("returns slots in clock order and one row per group sorted by code", () => {
+    const g = buildSlotGrid(groups, sessions, { nowHour: 14 });
+    assert.deepEqual(g.slots.map((s) => s.slot), ["1PM", "3PM", "8PM"]);
+    assert.deepEqual(g.rows.map((r) => r.code), ["A", "B"]);
+  });
+
+  it("marks each cell done, live, overdue, upcoming or not scheduled", () => {
+    const g = buildSlotGrid(groups, sessions, { nowHour: 14 });
+    const a = g.rows[0].cells;
+    const b = g.rows[1].cells;
+    assert.equal(a["1PM"].state, "done");
+    assert.equal(a["1PM"].messages, 40);
+    assert.equal(a["3PM"].state, "na");
+    assert.equal(a["8PM"].state, "upcoming");
+    assert.equal(b["1PM"].state, "live");
+    assert.equal(b["1PM"].messages, 12);
+    assert.equal(b["3PM"].state, "upcoming");
+    assert.equal(b["8PM"].state, "na");
+    const later = buildSlotGrid(groups, sessions, { nowHour: 16 });
+    assert.equal(later.rows[1].cells["3PM"].state, "overdue");
+    assert.equal(later.rows[0].cells["8PM"].state, "upcoming");
+  });
+
+  it("totals messages per group, per slot and overall", () => {
+    const g = buildSlotGrid(groups, sessions, { nowHour: 14 });
+    assert.equal(g.rows[0].total, 40);
+    assert.equal(g.rows[1].total, 12);
+    assert.equal(g.slots[0].messages, 52);
+    assert.equal(g.slots[0].scheduled, 2);
+    assert.equal(g.slots[0].done, 1);
+    assert.equal(g.slots[0].live, 1);
+    assert.equal(g.slots[1].messages, 0);
+    assert.equal(g.totalMessages, 52);
+  });
+
+  it("treats every unfinished slot as overdue for past dates and upcoming for future dates", () => {
+    const past = buildSlotGrid(groups, [], { nowHour: 24 });
+    assert.equal(past.rows[0].cells["8PM"].state, "overdue");
+    const future = buildSlotGrid(groups, [], { nowHour: -1 });
+    assert.equal(future.rows[0].cells["1PM"].state, "upcoming");
+  });
+
+  it("puts slots without a clock time last and never marks them overdue", () => {
+    const g = buildSlotGrid([{ code: "X", times: ["8PM", "1"] }], [], { nowHour: 23 });
+    assert.deepEqual(g.slots.map((s) => s.slot), ["8PM", "1"]);
+    assert.equal(g.rows[0].cells["1"].state, "upcoming");
+  });
+
+  it("is empty when there are no groups", () => {
+    const g = buildSlotGrid([], [], { nowHour: 12 });
+    assert.deepEqual(g.slots, []);
+    assert.deepEqual(g.rows, []);
+    assert.equal(g.totalMessages, 0);
+  });
+});
 
 describe("slotHour", () => {
   it("parses 12-hour slot labels into 24-hour clock hours", () => {

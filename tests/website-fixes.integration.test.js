@@ -112,4 +112,19 @@ describe("dashboard multi-slot sessions", () => {
     assert.equal(row.other_sessions[0].slot, "1PM");
     assert.equal(row.other_sessions[0].status, "excel_ready");
   });
+
+  it("analytics slotProgress marks the group done at 1PM and live at 3PM", async () => {
+    const { res, body } = await json("/api/dashboard/analytics?days=7", {
+      headers: { "x-auth-token": token },
+    });
+    assert.equal(res.status, 200);
+    assert.ok(Array.isArray(body.slotProgress));
+    const one = body.slotProgress.find((s) => s.slot === "1PM");
+    const three = body.slotProgress.find((s) => s.slot === "3PM");
+    assert.ok(one && three, "slotProgress should include 1PM and 3PM");
+    assert.ok(!one.pendingCodes.includes(groupCode));
+    assert.ok(!one.liveCodes.includes(groupCode));
+    assert.ok(three.liveCodes.includes(groupCode));
+    assert.ok(Number.isInteger(body.nowHour));
+  });
 });

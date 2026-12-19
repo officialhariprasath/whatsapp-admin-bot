@@ -88,7 +88,75 @@ function flattenMasterReportRows(groups, sessionMap) {
   return rows;
 }
 
+/** "1PM" -> 13, "12AM" -> 0; null when unparseable. */
+function slotHour(slot) {
+  const m = /^\s*(\d{1,2})\s*(AM|PM)\s*$/i.exec(String(slot || ""));
+  if (!m) return null;
+  const h = Number(m[1]) % 12;
+  return m[2].toUpperCase() === "PM" ? h + 12 : h;
+}
+
+/**
+ * Per-slot progress for today: which scheduled groups are done, live, or still pending.
+ * @param {Array<{code:string,times?:string[]}>} groups
+ * @param {Array<{group_code:string,slot:string,status:string,message_count?:number}>} sessions
+ * @param {{nowHour:number, nowMinute?:number}} opts current time in the business time zone
+ */
+const DONE_STATUSES = new Set(["ended", "excel_ready"]);
+const OVERDUE_GRACE_MINUTES = 15;
+
+function buildSlotProgress(groups, sessions, { nowHour, nowMinute = 0 } = {}) {
+  const nowMinutes = Number(nowHour) * 60 + (Number(nowMinute) || 0);
+  const bySlot = new Map();
+  for (const g of groups || []) {
+    for (const slot of Array.isArray(g.times) ? g.times : []) {
+      if (!bySlot.has(slot)) bySlot.set(slot, []);
+      bySlot.get(slot).push(g.code);
+    }
+  }
+  const sessionKey = (code, slot) => `${code}\u0000${slot}`;
+  const latest = new Map();
+  for (const s of sessions || []) {
+    const key = sessionKey(s.group_code, s.slot);
+    const prev = latest.get(key);
+    if (!prev || isActiveStatus(s.status) || (!isActiveStatus(prev.status) && s.id > prev.id)) {
+      latest.set(key, s);
+    }
+  }
+
+  return [...bySlot.entries()]
+    .sort((a, b) => (slotHour(a[0]) ?? 99) - (slotHour(b[0]) ?? 99))
+    .map(([slot, codes]) => {
+      const liveCodes = [];
+      const doneCodes = [];
+      const pendingCodes = [];
+      let messages = 0;
+      for (const code of [...codes].sort()) {
+        const s = latest.get(sessionKey(code, slot));
+        if (s) messages += Number(s.message_count) || 0;
+        if (s && isActiveStatus(s.status)) liveCodes.push(code);
+        else if (s && DONE_STATUSES.has(s.status)) doneCodes.push(code);
+        else pendingCodes.push(code);
+      }
+      const hour = slotHour(slot);
+      return {
+        slot,
+        hour,
+        scheduled: codes.length,
+        live: liveCodes.length,
+        done: doneCodes.length,
+        pending: pendingCodes.length,
+        overdue: pendingCodes.length > 0 && hour != null && nowMinutes >= hour * 60 + OVERDUE_GRACE_MINUTES,
+        liveCodes,
+        pendingCodes,
+        messages,
+      };
+    });
+}
+
 module.exports = {
+  slotHour,
+  buildSlotProgress,
   ACTIVE_STATUSES,
   isActiveStatus,
   pickPrimarySession,

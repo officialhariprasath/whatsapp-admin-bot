@@ -219,7 +219,8 @@ describe("managers role and ACL", () => {
       headers: { "x-auth-token": managerToken },
     });
     assert.equal(res.status, 200);
-    assert.ok(body.mix);
+    assert.equal(body.mix, undefined);
+    assert.ok(Array.isArray(body.slotProgress));
     assert.ok(Array.isArray(body.series));
     assert.ok(Array.isArray(body.byGroup));
   });

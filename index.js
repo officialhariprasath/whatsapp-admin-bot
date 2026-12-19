@@ -29,8 +29,8 @@ const {
   looksLikePhone,
   loginIdentifier,
 } = require("./identity");
-const { todayIndia } = require("./time");
-const { buildDashboardGroupRow, flattenMasterReportRows } = require("./dashboard-map");
+const { todayIndia, hourInTimeZone, minuteInTimeZone, DEFAULT_TZ } = require("./time");
+const { buildDashboardGroupRow, flattenMasterReportRows, buildSlotProgress } = require("./dashboard-map");
 const WHATSAPP_DENIED =
   "This WhatsApp number is not registered. Ask an admin to add you as an agent.";
 const whatsappOutbox = [];
@@ -1195,12 +1195,17 @@ app.get("/api/dashboard/analytics", resolveUser, async (req, res) => {
     const days = Number(req.query.days) || 7;
     const date = req.query.date || today();
     const scope = scopeOptsForUser(req.user);
-    const [mix, byGroup, series] = await Promise.all([
-      db.getTodayStatusMix(scope),
+    const [byGroup, series, groups, sessions] = await Promise.all([
       db.getMessagesByGroup(date, scope),
       db.getDashboardSeries(days, scope),
+      groupsForUser(req.user),
+      sessionsForUser(req.user, date),
     ]);
-    res.json({ mix, byGroup, series, date });
+    const todayStr = today();
+    const nowHour = date === todayStr ? hourInTimeZone(DEFAULT_TZ) : date < todayStr ? 24 : -1;
+    const nowMinute = date === todayStr ? minuteInTimeZone(DEFAULT_TZ) : 0;
+    const slotProgress = buildSlotProgress(groups, sessions, { nowHour, nowMinute });
+    res.json({ byGroup, series, slotProgress, nowHour, date });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

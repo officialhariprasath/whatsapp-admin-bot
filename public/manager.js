@@ -4,7 +4,6 @@ let managersCanEditGroups = false;
 let groupSlotDetailCode = null;
 let billUploadTargetSessionId = null;
 let agentsForEdit = [];
-let chartStatusMix = null;
 let chartByGroup = null;
 let chartSeries = null;
 
@@ -154,33 +153,9 @@ function chartColors() {
 function renderCharts(analytics) {
   if (typeof Chart === "undefined") return;
   const colors = chartColors();
-  const mix = analytics.mix || {};
   const byGroup = analytics.byGroup || [];
   const series = analytics.series || [];
   const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-  const mixCanvas = document.getElementById("chartStatusMix");
-  if (mixCanvas) {
-    chartStatusMix = destroyChart(chartStatusMix);
-    chartStatusMix = new Chart(mixCanvas, {
-      type: "doughnut",
-      data: {
-        labels: ["Idle", "Active", "Excel ready", "Ended"],
-        datasets: [
-          {
-            data: [mix.idle || 0, mix.active || 0, mix.excel_ready || 0, mix.ended || 0],
-            backgroundColor: [colors.muted, colors.blue, colors.green, colors.orange],
-          },
-        ],
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        animation: reduceMotion ? false : { duration: 700 },
-        plugins: { legend: { position: "bottom", labels: { color: colors.text } } },
-      },
-    });
-  }
 
   const groupCanvas = document.getElementById("chartByGroup");
   if (groupCanvas) {
@@ -251,7 +226,11 @@ async function loadDashboard() {
   document.getElementById("statActive").textContent = stats.activeSessions ?? 0;
   document.getElementById("statEnded").textContent = stats.endedToday ?? 0;
   document.getElementById("statMessages").textContent = stats.totalMessagesToday ?? 0;
-  if (analyticsRes?.ok) renderCharts(await analyticsRes.json());
+  if (analyticsRes?.ok) {
+    const analytics = await analyticsRes.json();
+    if (typeof renderSlotProgress === "function") renderSlotProgress(analytics);
+    renderCharts(analytics);
+  }
 }
 
 async function loadGroups() {
@@ -548,6 +527,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   const today = new Date().toISOString().split("T")[0];
   document.getElementById("sessionDate").value = today;
   setPageChrome("dashboard");
+
+  document.getElementById("slotProgress")?.addEventListener("click", (e) => {
+    const chip = e.target.closest("[data-open-group]");
+    if (chip) openGroupSlots(chip.getAttribute("data-open-group"));
+  });
 
   const billInput = document.getElementById("billImageUploadInput");
   if (billInput) {

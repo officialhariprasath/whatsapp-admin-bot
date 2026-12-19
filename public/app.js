@@ -16,7 +16,7 @@ let billUploadTargetSessionId = null;
 let selectedAgentId = null;
 let selectedManagerId = null;
 let currentTab = "dashboard";
-let chartStatusMix = null;
+let dashboardSearch = "";
 let chartByGroup = null;
 let chartSeries = null;
 let isImpersonating = false;
@@ -475,6 +475,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   const myGroupsTbody = document.getElementById("myGroupsTable");
   if (myGroupsTbody) myGroupsTbody.addEventListener("click", openGroupFromClick);
+  ["dashboardTable", "slotProgress", "groupsTable"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.addEventListener("click", handleGroupActionClick);
+    el.addEventListener("click", openGroupFromClick);
+  });
 
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
@@ -598,13 +604,66 @@ async function loadDashboard() {
     document.getElementById("statEnded").textContent = stats.endedToday;
     document.getElementById("statMessages").textContent = stats.totalMessagesToday;
 
+    renderDashboardTable();
     if (analyticsRes.ok) {
-      renderCharts(await analyticsRes.json());
+      const analytics = await analyticsRes.json();
+      renderSlotProgress(analytics);
+      renderCharts(analytics);
     }
     if (userRole === "admin") renderGroupsCards();
   } catch (err) {
     console.error(err);
   }
+}
+
+function isLiveStatus(status) {
+  return status === "started" || status === "receiving";
+}
+
+function renderDashboardTable() {
+  const tbody = document.getElementById("dashboardTable");
+  if (!tbody) return;
+  const live = dashboardData.filter((g) => isLiveStatus(g.status));
+  const countEl = document.getElementById("liveGroupsCount");
+  if (countEl) countEl.textContent = String(live.length);
+  const q = (dashboardSearch || "").toLowerCase();
+  const filtered = live.filter((g) => String(g.group_code || "").toLowerCase().includes(q));
+  if (!filtered.length) {
+    const msg = live.length
+      ? "No live groups match your search."
+      : "No groups are live right now. They appear here as soon as an agent starts a slot.";
+    tbody.innerHTML = `<tr><td colspan="7" class="empty">${msg}</td></tr>`;
+    return;
+  }
+  tbody.innerHTML = filtered
+    .map((g) => {
+      const gc = escapeHtml(g.group_code);
+      const status = escapeHtml(g.status);
+      return `<tr>
+        <td>
+          <button type="button" class="btn btn-link dashboard-group-open" data-open-group="${gc}"><strong>${gc}</strong></button>
+        </td>
+        <td>${escapeHtml(formatTimesCell(g.times))}</td>
+        <td><span class="badge badge-${status}">${status.replace(/_/g, " ")}</span></td>
+        <td>${escapeHtml(g.slot || "-")}</td>
+        <td>${g.message_count || 0}</td>
+        <td>${escapeHtml(g.owner_phone || "-")}</td>
+        <td class="actions">
+          <button type="button" class="btn btn-secondary btn-sm dashboard-group-open" data-open-group="${gc}" title="View by time slot" aria-label="View ${gc} by time slot"><i class="fa-solid fa-clock"></i></button>
+          ${
+            canDownloadExcel()
+              ? `<button type="button" class="btn btn-success btn-sm" data-group-action="report" data-code="${gc}" title="Group report" aria-label="Download ${gc} group report"><i class="fa-solid fa-chart-bar"></i></button>`
+              : ""
+          }
+        </td>
+      </tr>`;
+    })
+    .join("");
+}
+
+function filterDashboardGroups() {
+  dashboardSearch = document.getElementById("dashboardSearch")?.value || "";
+  renderDashboardTable();
 }
 
 function chartColors() {
@@ -633,38 +692,9 @@ function destroyChart(ref) {
 function renderCharts(analytics) {
   if (typeof Chart === "undefined") return;
   const colors = chartColors();
-  const mix = analytics.mix || {};
   const byGroup = analytics.byGroup || [];
   const series = analytics.series || [];
   const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-
-  const mixCanvas = document.getElementById("chartStatusMix");
-  if (mixCanvas) {
-    chartStatusMix = destroyChart(chartStatusMix);
-    chartStatusMix = new Chart(mixCanvas, {
-      type: "doughnut",
-      data: {
-        labels: ["Idle", "Active", "Excel ready", "Ended"],
-        datasets: [
-          {
-            data: [
-              mix.idle || 0,
-              mix.active || 0,
-              mix.excel_ready || 0,
-              mix.ended || 0,
-            ],
-            backgroundColor: [colors.muted, colors.blue, colors.green, colors.orange],
-          },
-        ],
-      },
-      options: {
-        responsive: true,
-        maintainAspectRatio: false,
-        animation: reduceMotion ? false : { duration: 700 },
-        plugins: { legend: { position: "bottom", labels: { color: colors.text } } },
-      },
-    });
-  }
 
   const groupCanvas = document.getElementById("chartByGroup");
   if (groupCanvas) {
@@ -1509,7 +1539,7 @@ function selectedAgentNames(agentIds = []) {
   return agentIds
     .map((id) => {
       const a = agentsData.find((x) => x.id === Number(id));
-      return a?.username || a?.phone || `#${id}`;
+      return escapeHtml(a?.username || a?.phone || `#${id}`);
     })
     .join(", ");
 }
@@ -1542,11 +1572,15 @@ function renderGroupsCards() {
   if (!wrap) return;
   const q = (currentSearch || "").toLowerCase();
   const list = allGroupsData.filter((g) => String(g.code || "").toLowerCase().includes(q));
+  const countEl = document.getElementById("groupsCount");
+  if (countEl) countEl.textContent = String(allGroupsData.length);
   if (!list.length) {
-    wrap.innerHTML = `<div class="empty-state"><p>${allGroupsData.length ? "No groups match your search." : "No groups yet."}</p><button type="button" class="btn btn-primary" onclick="openAddGroupModal()"><i class="fa-solid fa-plus"></i> Add group</button></div>`;
-    if (tbody) tbody.innerHTML = "";
+    const msg = allGroupsData.length ? "No groups match your search." : "No groups yet.";
+    wrap.innerHTML = `<div class="empty-state"><p>${msg}</p><button type="button" class="btn btn-primary" onclick="openAddGroupModal()"><i class="fa-solid fa-plus"></i> Add group</button></div>`;
+    if (tbody) tbody.innerHTML = `<tr><td colspan="7" class="empty">${msg}</td></tr>`;
     return;
   }
+  if (tbody) tbody.innerHTML = list.map(renderGroupTableRow).join("");
   wrap.innerHTML = list
     .map((g) => {
       const sess = sessionByCode(g.code) || {
@@ -1583,8 +1617,54 @@ function renderGroupsCards() {
       </article>`;
     })
     .join("");
-  if (tbody) {
-    tbody.innerHTML = list.map((g) => `<tr><td>${escapeHtml(g.code)}</td></tr>`).join("");
+}
+
+function todaySummaryCell(code) {
+  const sess = sessionByCode(code);
+  if (!sess || !sess.status || sess.status === "idle") return `<span class="muted">No session yet</span>`;
+  const count = 1 + (Array.isArray(sess.other_sessions) ? sess.other_sessions.length : 0);
+  const status = escapeHtml(sess.status);
+  return `<span class="badge badge-${status}">${status.replace(/_/g, " ")}</span>
+    <span class="muted">${escapeHtml(sess.slot || "")}${count > 1 ? ` · ${count} slots` : ""}</span>`;
+}
+
+function renderGroupTableRow(g) {
+  const gc = escapeHtml(g.code);
+  const times = Array.isArray(g.times) ? g.times : [];
+  const managers = selectedManagerNames(g.manager_ids || []);
+  const created = g.created_at ? new Date(g.created_at).toLocaleDateString() : "—";
+  return `<tr>
+    <td><button type="button" class="btn btn-link dashboard-group-open" data-open-group="${gc}"><strong>${gc}</strong></button></td>
+    <td>${escapeHtml(times.join(", ") || "—")}</td>
+    <td>${selectedAgentNames(g.agent_ids || [])}</td>
+    <td>${managers ? escapeHtml(managers) : `<span class="muted">None</span>`}</td>
+    <td class="groups-today-cell">${todaySummaryCell(g.code)}</td>
+    <td>${escapeHtml(created)}</td>
+    <td class="actions">
+      <button type="button" class="btn btn-primary btn-sm" data-group-action="edit" data-code="${gc}" title="Edit" aria-label="Edit ${gc}"><i class="fa-solid fa-pen"></i></button>
+      <button type="button" class="btn btn-danger btn-sm" data-group-action="delete" data-code="${gc}" title="Delete" aria-label="Delete ${gc}"><i class="fa-solid fa-trash"></i></button>
+      <button type="button" class="btn btn-success btn-sm" data-group-action="report" data-code="${gc}" title="Group report" aria-label="Download ${gc} group report"><i class="fa-solid fa-chart-bar"></i></button>
+    </td>
+  </tr>`;
+}
+
+function handleGroupActionClick(e) {
+  const btn = e.target.closest("[data-group-action]");
+  if (!btn) return;
+  e.stopPropagation();
+  const code = btn.getAttribute("data-code");
+  const action = btn.getAttribute("data-group-action");
+  if (action === "report") return downloadGroupReport(code);
+  if (action === "delete") return deleteGroup(code);
+  if (action === "edit") {
+    const g = allGroupsData.find((x) => x.code === code);
+    if (!g) return;
+    openEditModal(
+      g.code,
+      (g.times || []).join(","),
+      (g.agent_ids || []).join(","),
+      (g.manager_ids || []).join(",")
+    );
   }
 }
 

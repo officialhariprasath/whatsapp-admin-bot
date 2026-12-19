@@ -8,6 +8,7 @@
   <link rel="manifest" href="/manifest.webmanifest">
   <link rel="icon" href="/logo.svg" type="image/svg+xml">
   <script src="/theme.js"></script>
+  <script src="/password-toggle.js" defer></script>
   <link rel="stylesheet" href="/style.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
 </head>
@@ -103,9 +104,15 @@
           </div>
         </div>
         <div class="analytics-grid">
-          <div class="card analytics-card">
-            <div class="card-header"><h3><i class="fa-solid fa-chart-pie"></i> Today’s session mix</h3></div>
-            <div class="card-body chart-wrap"><canvas id="chartStatusMix"></canvas></div>
+          <div class="card analytics-card analytics-card--wide">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-list-check"></i> Today’s slot progress</h3>
+              <span class="muted slot-progress-clock" id="slotProgressClock"></span>
+            </div>
+            <p class="sr-only" id="slotProgressStatus" role="status"></p>
+            <div class="card-body" id="slotProgress">
+              <p class="empty">Loading…</p>
+            </div>
           </div>
           <div class="card analytics-card">
             <div class="card-header"><h3><i class="fa-solid fa-chart-column"></i> Messages by group</h3></div>
@@ -233,6 +240,7 @@
   <div id="toast" class="toast"></div>
   <script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
+  <script src="/slot-progress.js"></script>
   <script src="/manager.js"></script>
 </body>
 </html>

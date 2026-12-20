@@ -12,11 +12,14 @@ function webhookPayload(message) {
 }
 
 async function postWebhook(message) {
-  return fetch(BASE + "/webhook", {
+  const res = await fetch(BASE + "/webhook", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(webhookPayload(message)),
   });
+  // The webhook replies before processing; wait for the background work to finish.
+  await fetch(BASE + "/api/test/webhook-drain", { method: "POST" });
+  return res;
 }
 
 async function clearOutbox() {

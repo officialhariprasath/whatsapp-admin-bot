@@ -1,5 +1,3 @@
-const socket = io();
-
 function getAuthHeaders() {
   return {
     "Content-Type": "application/json",
@@ -258,9 +256,21 @@ async function changeAgentPassword() {
   showToast("Password changed");
 }
 
-socket.on("dashboard-update", () => {
-  loadDashboard();
-});
+function isTabActive(name) {
+  return Boolean(document.getElementById("tab-" + name)?.classList.contains("active"));
+}
+
+/** Live update: reload only what is on screen right now. */
+async function refreshVisibleView() {
+  const jobs = [];
+  if (isTabActive("dashboard")) jobs.push(loadDashboard());
+  if (isTabActive("groups")) jobs.push(loadGroups());
+  if (isTabActive("stats")) jobs.push(loadGroupStats());
+  if (isTabActive("sessions")) jobs.push(loadSessions());
+  await Promise.all(jobs);
+}
+
+connectLiveUpdates(refreshVisibleView);
 
 document.addEventListener("DOMContentLoaded", async () => {
   const ok = await ensureAgent();

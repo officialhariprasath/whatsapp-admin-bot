@@ -18,6 +18,8 @@ async function postWebhook(message) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(webhookPayload(message)),
   });
+  // The webhook replies before processing; wait for the background work to finish.
+  await fetch(BASE + "/api/test/webhook-drain", { method: "POST" });
   return res;
 }
 

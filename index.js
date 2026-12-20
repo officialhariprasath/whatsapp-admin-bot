@@ -36,6 +36,13 @@ const {
   buildSlotProgress,
   buildSlotGrid,
 } = require("./dashboard-map");
+const {
+  extractMessages,
+  waTimestampToDate,
+  createKeyedSerialRunner,
+  createSerialJobQueue,
+  createThrottledNotifier,
+} = require("./pipeline");
 const WHATSAPP_DENIED =
   "This WhatsApp number is not registered. Ask an admin to add you as an agent.";
 const whatsappOutbox = [];
@@ -113,8 +120,35 @@ function today() {
   return todayIndia();
 }
 
-function emitUpdate() {
-  io.emit("dashboard-update");
+const DASHBOARD_UPDATE_WINDOW_MS = Number(process.env.DASHBOARD_UPDATE_WINDOW_MS) || 2000;
+
+const dashboardNotifier = createThrottledNotifier({
+  windowMs: DASHBOARD_UPDATE_WINDOW_MS,
+  emit: (orgId) => io.to(`org:${orgId}`).emit("dashboard-update"),
+});
+
+/** Tells dashboards of one org that data changed (at most one event per org per window). */
+function notifyOrg(orgId) {
+  if (orgId == null) return;
+  dashboardNotifier.notify(String(orgId));
+}
+
+const groupOrgCache = new Map();
+const GROUP_ORG_CACHE_MS = 60 * 1000;
+
+async function notifyGroupOrg(groupCode) {
+  try {
+    const key = String(groupCode || "");
+    const cached = groupOrgCache.get(key);
+    let orgId = cached && Date.now() - cached.at < GROUP_ORG_CACHE_MS ? cached.orgId : undefined;
+    if (orgId === undefined) {
+      orgId = await db.getGroupOrgId(key);
+      groupOrgCache.set(key, { orgId, at: Date.now() });
+    }
+    notifyOrg(orgId);
+  } catch (err) {
+    console.error("notifyGroupOrg:", err.message);
+  }
 }
 
 const EXPORTS_DIR = path.join(__dirname, "exports");
@@ -412,6 +446,18 @@ async function resolveUser(req, res, next) {
   if (!token) {
     return res.status(401).json({ error: "Unauthorized" });
   }
+  const result = await userFromToken(token);
+  if (result.error === "disabled") {
+    return res.status(403).json({ error: "This account has been disabled. Contact support." });
+  }
+  if (!result.user) return res.status(401).json({ error: "Unauthorized" });
+  req.user = result.user;
+  next();
+}
+
+/** Looks up a dashboard session token. Returns { user } or { error: "unauthorized" | "disabled" }. */
+async function userFromToken(token) {
+  if (!token) return { error: "unauthorized" };
   const t = String(token);
   let user = null;
   const tenantAdmin = await db.getTenantAdminBySessionToken(t);
@@ -459,15 +505,12 @@ async function resolveUser(req, res, next) {
       };
     }
   }
-  if (!user) return res.status(401).json({ error: "Unauthorized" });
+  if (!user) return { error: "unauthorized" };
   if (!user.impersonating) {
     const org = await db.getOrganization(user.orgId);
-    if (!org || org.status !== "active") {
-      return res.status(403).json({ error: "This account has been disabled. Contact support." });
-    }
+    if (!org || org.status !== "active") return { error: "disabled" };
   }
-  req.user = user;
-  next();
+  return { user };
 }
 
 function denyImpersonation(req, res, next) {
@@ -518,37 +561,98 @@ app.get("/webhook", (req, res) => {
 });
 
 // ---------------- RECEIVE WEBHOOK ----------------
+// Each message is saved to webhook_inbox (deduped by WhatsApp id) before Meta gets 200;
+// the real work runs afterwards, in order per sender.
 app.post("/webhook", async (req, res) => {
-  try {
-    const msg = req.body.entry?.[0]?.changes?.[0]?.value?.messages?.[0];
-    if (!msg) return res.sendStatus(200);
+  const messages = extractMessages(req.body);
+  if (!messages.length) return res.sendStatus(200);
 
-    const from = msg.from;
+  const stored = [];
+  let failed = false;
+  for (const msg of messages) {
+    try {
+      const row = await db.inboxInsert({
+        waMessageId: msg.id ? String(msg.id) : null,
+        sender: msg.from,
+        payload: msg,
+      });
+      if (row) stored.push(row);
+    } catch (err) {
+      failed = true;
+      console.error("Webhook inbox insert:", err.message);
+      break;
+    }
+  }
+  res.sendStatus(failed ? 500 : 200);
+  for (const row of stored) scheduleInboxRow(row);
+});
 
-    const access = await resolveWhatsappAccess(from);
+const senderRunner = createKeyedSerialRunner({
+  onError: (err, key) => console.error(`Webhook worker (${key}):`, err.message),
+});
+const scheduledInboxIds = new Set();
+const testHooks = { processingDelayMs: 0, exportFailures: 0 };
 
-    if (msg.type === "text") {
-      const text = msg.text.body.trim();
+function scheduleInboxRow(row) {
+  if (scheduledInboxIds.has(row.id)) return;
+  scheduledInboxIds.add(row.id);
+  const key = phoneMatchKeyForQueue(row.sender);
+  senderRunner.run(key, async () => {
+    try {
+      if (testHooks.processingDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, testHooks.processingDelayMs));
+      }
+      const payload = typeof row.payload === "string" ? JSON.parse(row.payload) : row.payload;
+      await handleWhatsappMessage(payload);
+      await db.inboxMarkProcessed(row.id);
+    } catch (err) {
+      console.error("Webhook error:", err.response?.data || err.message);
+      console.error("Webhook stack:", err.stack);
+      await db.inboxMarkProcessed(row.id, err.message || String(err)).catch(() => {});
+    } finally {
+      scheduledInboxIds.delete(row.id);
+    }
+  });
+}
 
-      if (access.role === "denied") {
-        await sendText(from, WHATSAPP_DENIED);
-      } else if (text.toLowerCase() === "/start") {
-        await sendGroupList(from);
-      } else if (text.toLowerCase() === "/end") {
-        await finishSession(from);
-      } else {
-        const session = await db.getAnyActiveSessionForOwner(from);
-        if (session) {
-          await db.addMessage(session.id, text);
-          emitUpdate();
-        }
+function phoneMatchKeyForQueue(sender) {
+  return canonicalPhone(sender) || normalizePhoneDigits(sender) || String(sender || "");
+}
+
+async function handleWhatsappMessage(msg) {
+  const from = String(msg.from);
+  const access = await resolveWhatsappAccess(from);
+
+  if (msg.type === "text") {
+    const text = String(msg.text?.body ?? "").trim();
+    if (!text) return;
+
+    if (access.role === "denied") {
+      await sendText(from, WHATSAPP_DENIED);
+    } else if (text.toLowerCase() === "/start") {
+      await sendGroupList(from);
+    } else if (text.toLowerCase() === "/end") {
+      await finishSession(from);
+    } else {
+      const session = await db.getAnyActiveSessionForOwner(from);
+      if (session) {
+        const inserted = await db.addMessage(session.id, text, {
+          waMessageId: msg.id ? String(msg.id) : null,
+          sentAt: waTimestampToDate(msg.timestamp),
+        });
+        if (inserted) await notifyGroupOrg(session.group_code);
       }
     }
+    return;
+  }
 
-    if (msg.type === "interactive") {
-      const reply = msg.interactive.list_reply.id;
+  if (msg.type === "interactive") {
+    const reply = String(
+      msg.interactive?.list_reply?.id || msg.interactive?.button_reply?.id || ""
+    );
+    if (!reply) return;
 
-      if (reply.startsWith("GROUP_")) {
+    if (reply.startsWith("GROUP_")) {
         if (access.role === "denied") {
           await sendText(from, WHATSAPP_DENIED);
         } else {
@@ -567,7 +671,7 @@ app.post("/webhook", async (req, res) => {
         const group = picked ? String(picked).toUpperCase() : "";
         if (!group) {
           await sendText(from, "Please choose a group again with /start, then pick a time.");
-          return res.sendStatus(200);
+          return;
         }
 
         if (access.role === "denied") {
@@ -594,7 +698,7 @@ app.post("/webhook", async (req, res) => {
                   from,
                   `✅ Session started for ${group} - ${slot}\nForward messages now.\nSend /end when finished.`
                 );
-                emitUpdate();
+                await notifyGroupOrg(group);
               } catch (err) {
                 if (err && (err.code === "SESSION_CONFLICT" || err.code === "23505")) {
                   const ownerConflict = String(err.constraint || "").includes("owner");
@@ -613,14 +717,7 @@ app.post("/webhook", async (req, res) => {
         }
       }
     }
-
-    res.sendStatus(200);
-  } catch (err) {
-    console.error("Webhook error:", err.response?.data || err.message);
-    console.error("Webhook stack:", err.stack);
-    res.sendStatus(500);
-  }
-});
+}
 
 // ---------------- SEND GROUP LIST ----------------
 async function sendGroupList(to) {
@@ -723,27 +820,109 @@ async function finishSession(from) {
     return;
   }
 
-  const messages = await db.getMessages(session.id);
-  const fileName = `${session.id}_${session.group_code}_${today()}_${session.slot}.xlsm`;
-  ensureExportsDir();
+  const ended = await db.markSessionEnding(session.id);
+  if (!ended) {
+    await sendText(from, "❌ No active session.");
+    return;
+  }
+  await notifyGroupOrg(ended.group_code);
+  await sendText(
+    from,
+    `⏳ Session ended for ${ended.group_code} - ${ended.slot}.\nPreparing your Excel (${ended.message_count} message(s))…`
+  );
+  exportQueue.enqueue(ended.id);
+}
+
+// ---------------- EXCEL EXPORT QUEUE ----------------
+const EXPORT_MAX_ATTEMPTS = 3;
+
+function exportRetryDelayMs(attempt) {
+  if (whatsappStubEnabled()) return 50 * attempt;
+  return 5000 * attempt;
+}
+
+function dateOnlyText(value) {
+  if (value instanceof Date) {
+    const y = value.getFullYear();
+    const m = String(value.getMonth() + 1).padStart(2, "0");
+    const d = String(value.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+  return String(value || today()).slice(0, 10);
+}
+
+async function exportSession(sessionId) {
+  const session = await db.getSessionById(sessionId);
+  if (!session || session.export_state !== "queued") return;
+
+  const fileName = `${session.id}_${session.group_code}_${dateOnlyText(session.session_date)}_${session.slot}.xlsm`;
   const filePath = path.join(EXPORTS_DIR, fileName);
-  await buildSessionWorkbookFromTemplate(messages, filePath);
+  let messages;
+  try {
+    if (testHooks.exportFailures > 0) {
+      testHooks.exportFailures -= 1;
+      throw new Error("Simulated Excel build failure");
+    }
+    messages = await db.getMessages(session.id);
+    ensureExportsDir();
+    await buildSessionWorkbookFromTemplate(messages, filePath);
+    await db.completeExport(session.id, filePath);
+  } catch (err) {
+    console.error(`Excel export for session ${session.id}:`, err.message);
+    const result = await db.failExport(session.id, EXPORT_MAX_ATTEMPTS);
+    if (result?.export_state === "queued") {
+      exportQueue.enqueueLater(session.id, exportRetryDelayMs(result.export_attempts));
+    } else {
+      await notifyGroupOrg(session.group_code);
+      await sendText(
+        session.owner_phone,
+        `❌ Could not prepare the Excel for ${session.group_code} - ${session.slot} ` +
+          `after ${EXPORT_MAX_ATTEMPTS} tries. Your ${session.message_count} message(s) are saved ` +
+          `and visible on the web dashboard. Please tell your admin.`
+      ).catch(() => {});
+    }
+    return;
+  }
 
-  await db.endSession(session.id, filePath);
-  emitUpdate();
-
+  await notifyGroupOrg(session.group_code);
   const caption = `✅ ${messages.length} message(s)`;
   try {
     const mediaId = await uploadWhatsAppMediaForDocument(filePath, fileName);
-    await sendWhatsAppDocumentMessage(from, mediaId, fileName, caption);
+    await sendWhatsAppDocumentMessage(session.owner_phone, mediaId, fileName, caption);
   } catch (err) {
-    console.error("finishSession document send:", err.response?.data || err.message || err);
+    console.error("Excel document send:", err.response?.data || err.message || err);
     await sendText(
-      from,
+      session.owner_phone,
       `✅ Excel saved: ${fileName}\nMessages: ${messages.length}\n` +
         `Download: open your web dashboard → Sessions tab → Excel button.\n` +
         `(If you expected the file here, check server logs — Meta media upload may need permissions.)`
+    ).catch(() => {});
+  }
+}
+
+const exportQueue = createSerialJobQueue(exportSession, {
+  onError: (err, id) => console.error(`Excel export queue (${id}):`, err.message),
+});
+
+async function runRecovery() {
+  const pending = await db.inboxPending();
+  for (const row of pending) scheduleInboxRow(row);
+  const exports = await db.sessionsPendingExport();
+  for (const id of exports) exportQueue.enqueue(id);
+  const pruned = await db.inboxPrune(7);
+  if (pending.length || exports.length || pruned) {
+    console.log(
+      `Recovery: ${pending.length} webhook message(s), ${exports.length} Excel export(s), pruned ${pruned}`
     );
+  }
+  return { inbox: pending.length, exports: exports.length, pruned };
+}
+
+async function waitForPipelineIdle() {
+  for (let i = 0; i < 50; i += 1) {
+    await senderRunner.idle();
+    await exportQueue.idle();
+    if (senderRunner.pending === 0 && exportQueue.size === 0) return;
   }
 }
 
@@ -909,7 +1088,7 @@ app.post("/api/groups", resolveUser, requireAdmin, async (req, res) => {
       await db.filterIdsInOrg("managers", Array.isArray(managerIds) ? managerIds : [], orgId),
       orgId
     );
-    emitUpdate();
+    notifyOrg(req.user.orgId);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -940,7 +1119,8 @@ app.put("/api/groups/:code", resolveUser, async (req, res) => {
         Array.isArray(agentIds) ? await db.filterIdsInOrg("agents", agentIds, orgId) : undefined,
         Array.isArray(managerIds) ? await db.filterIdsInOrg("managers", managerIds, orgId) : undefined
       );
-      emitUpdate();
+      groupOrgCache.clear();
+      notifyOrg(req.user.orgId);
       return res.json({ success: true });
     }
 
@@ -965,7 +1145,7 @@ app.put("/api/groups/:code", resolveUser, async (req, res) => {
         Array.isArray(agentIds) ? await db.filterIdsInOrg("agents", agentIds, orgId) : undefined,
         undefined
       );
-      emitUpdate();
+      notifyOrg(req.user.orgId);
       return res.json({ success: true });
     }
 
@@ -981,7 +1161,8 @@ app.delete("/api/groups/:code", resolveUser, requireAdmin, async (req, res) => {
       return res.status(404).json({ error: "Group not found" });
     }
     await db.deleteGroup(req.params.code);
-    emitUpdate();
+    groupOrgCache.clear();
+    notifyOrg(req.user.orgId);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1104,7 +1285,7 @@ app.post(
         } catch {}
       }
       await db.setSessionBillImagePath(sessionId, req.file.path);
-      emitUpdate();
+      notifyOrg(req.user.orgId);
       res.json({ success: true });
     } catch (e) {
       if (req.file?.path) {
@@ -1131,7 +1312,7 @@ app.delete("/api/sessions/:id/bill", resolveUser, requireAdminOrManagerBillAcces
         fs.unlinkSync(oldPath);
       } catch {}
     }
-    emitUpdate();
+    notifyOrg(req.user.orgId);
     res.json({ success: true });
   } catch (e) {
     res.status(500).json({ error: e.message });
@@ -1359,12 +1540,13 @@ app.post("/api/settings/reset", resolveUser, requireAdmin, async (req, res) => {
     }
 
     await db.resetOrgData(orgId);
+    groupOrgCache.clear();
 
     if (!req.user.impersonating && req.user.tenantAdminId) {
       await db.updateTenantAdmin(req.user.tenantAdminId, { sessionToken: null });
     }
 
-    emitUpdate();
+    notifyOrg(req.user.orgId);
     res.json({ success: true, message: "Application reset successfully" });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1573,7 +1755,7 @@ app.post("/api/agents", resolveUser, requireAdmin, async (req, res) => {
     }
     const hash = bcrypt.hashSync(password, 10);
     const row = await db.createAgent(digits, hash, user, req.user.orgId);
-    emitUpdate();
+    notifyOrg(req.user.orgId);
     res.json({ success: true, agent: row });
   } catch (err) {
     if (String(err.message).includes("unique") || err.code === "23505") {
@@ -1594,7 +1776,7 @@ app.delete("/api/agents/:id", resolveUser, requireAdmin, async (req, res) => {
       return res.status(404).json({ error: "Agent not found" });
     }
     await db.deleteAgent(agent.id);
-    emitUpdate();
+    notifyOrg(req.user.orgId);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1709,7 +1891,7 @@ app.post("/api/managers", resolveUser, requireAdmin, async (req, res) => {
     }
     const hash = bcrypt.hashSync(password, 10);
     const row = await db.createManager(digits, hash, user, req.user.orgId);
-    emitUpdate();
+    notifyOrg(req.user.orgId);
     res.json({ success: true, manager: row });
   } catch (err) {
     if (String(err.message).includes("unique") || err.code === "23505") {
@@ -1730,7 +1912,7 @@ app.delete("/api/managers/:id", resolveUser, requireAdmin, async (req, res) => {
       return res.status(404).json({ error: "Manager not found" });
     }
     await db.deleteManager(manager.id);
-    emitUpdate();
+    notifyOrg(req.user.orgId);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -1990,7 +2172,8 @@ app.patch("/api/superadmin/orgs/:id", requireSuperAdmin, async (req, res) => {
         await db.updateTenantAdmin(admin.id, { passwordHash: hashPassword(pw), sessionToken: null });
       }
     }
-    emitUpdate();
+    if (patch.status === "disabled") io.in(`org:${id}`).disconnectSockets(true);
+    else notifyOrg(id);
     res.json({ success: true, org: updated });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2010,7 +2193,8 @@ app.delete("/api/superadmin/orgs/:id", requireSuperAdmin, async (req, res) => {
       unlinkQuietly(s.excel_path);
     }
     await db.deleteOrganization(id);
-    emitUpdate();
+    groupOrgCache.clear();
+    io.in(`org:${id}`).disconnectSockets(true);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2088,12 +2272,58 @@ if (process.env.WHATSAPP_STUB === "1") {
     for (const key of Object.keys(userState)) delete userState[key];
     res.json({ success: true });
   });
+  app.post("/api/test/webhook-drain", async (req, res) => {
+    await waitForPipelineIdle();
+    res.json({ success: true });
+  });
+  app.post("/api/test/processing-delay", (req, res) => {
+    testHooks.processingDelayMs = Math.max(0, Number(req.body?.ms) || 0);
+    res.json({ success: true, ms: testHooks.processingDelayMs });
+  });
+  app.post("/api/test/export-failures", (req, res) => {
+    testHooks.exportFailures = Math.max(0, Number(req.body?.count) || 0);
+    res.json({ success: true, count: testHooks.exportFailures });
+  });
+  app.post("/api/test/run-recovery", async (req, res) => {
+    const result = await runRecovery();
+    await waitForPipelineIdle();
+    res.json({ success: true, ...result });
+  });
+  app.post("/api/test/inbox-seed", async (req, res) => {
+    // Stores a webhook message without processing it, like a crash right after the 200 reply.
+    const msg = req.body?.message;
+    if (!msg?.from) return res.status(400).json({ error: "message.from required" });
+    const row = await db.inboxInsert({
+      waMessageId: msg.id ? String(msg.id) : null,
+      sender: msg.from,
+      payload: msg,
+    });
+    res.json({ success: true, id: row?.id ?? null });
+  });
+  app.post("/api/test/queue-export-only", async (req, res) => {
+    // Marks a session as queued for export without running the queue, like a crash mid-/end.
+    const id = Number(req.body?.sessionId);
+    const ended = await db.markSessionEnding(id);
+    res.json({ success: Boolean(ended) });
+  });
 }
 
 // ---------------- SOCKET.IO ----------------
+io.use(async (socket, next) => {
+  try {
+    const result = await userFromToken(socket.handshake.auth?.token);
+    if (!result.user) return next(new Error(result.error || "unauthorized"));
+    socket.data.user = result.user;
+    next();
+  } catch (err) {
+    next(new Error("unauthorized"));
+  }
+});
+
 io.on("connection", (socket) => {
-  console.log("Dashboard client connected");
-  socket.on("disconnect", () => console.log("Dashboard client disconnected"));
+  const orgId = socket.data.user?.orgId;
+  if (orgId != null) socket.join(`org:${orgId}`);
+  socket.emit("joined", { orgId });
 });
 
 // ---------------- START ----------------
@@ -2105,6 +2335,7 @@ io.on("connection", (socket) => {
     ensureBillsDir();
     httpServer.listen(process.env.PORT, () => {
       console.log(`🚀 Server running on port ${process.env.PORT}`);
+      runRecovery().catch((err) => console.error("Startup recovery:", err.message));
     });
   } catch (err) {
     console.error("❌ Failed to start server:", err && err.stack ? err.stack : err);

@@ -1,5 +1,3 @@
-const socket = io();
-
 let dashboardData = [];
 let allGroupsData = [];
 let agentsData = [];
@@ -351,16 +349,26 @@ function renderManagerCheckboxes(containerId, selected = []) {
     .join("");
 }
 
-socket.on("dashboard-update", () => {
-  loadDashboard();
-  if (userRole === "admin") loadGroupsPage();
-  if (userRole === "agent") loadMyGroups();
-  loadAllSessions();
+function isTabActive(name) {
+  return Boolean(document.getElementById("tab-" + name)?.classList.contains("active"));
+}
+
+/** Live update: reload only what is on screen right now. */
+async function refreshVisibleView() {
   const slotsPage = document.getElementById("page-group-slots");
   if (groupSlotDetailCode && slotsPage && !slotsPage.hidden) {
-    reloadGroupSlotsPage();
+    await reloadGroupSlotsPage();
+    return;
   }
-});
+  const jobs = [];
+  if (isTabActive("dashboard")) jobs.push(loadDashboard());
+  if (isTabActive("groups") && userRole === "admin") jobs.push(loadGroupsPage());
+  if (isTabActive("mygroups") && userRole === "agent") jobs.push(loadMyGroups());
+  if (isTabActive("sessions")) jobs.push(loadAllSessions());
+  await Promise.all(jobs);
+}
+
+connectLiveUpdates(refreshVisibleView);
 
 document.addEventListener("DOMContentLoaded", async () => {
   checkAuth();

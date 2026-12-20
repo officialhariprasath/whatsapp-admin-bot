@@ -310,6 +310,8 @@ async function initTables() {
       WHERE status IN ('started', 'receiving')
     `);
 
+    await initWebhookPipeline(conn);
+
     const { rows: pickRows } = await conn.query(
       "SELECT phone, group_code FROM whatsapp_picks"
     );
@@ -331,6 +333,42 @@ async function initTables() {
   } finally {
     conn.release();
   }
+}
+
+async function initWebhookPipeline(conn) {
+  await conn.query(`
+    CREATE TABLE IF NOT EXISTS webhook_inbox (
+      id SERIAL PRIMARY KEY,
+      wa_message_id TEXT NULL,
+      sender VARCHAR(50) NOT NULL DEFAULT '',
+      payload JSONB NOT NULL,
+      received_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      processed_at TIMESTAMPTZ NULL,
+      attempts INT NOT NULL DEFAULT 0,
+      last_error TEXT NULL
+    )
+  `);
+  await conn.query(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_webhook_inbox_wa_id
+    ON webhook_inbox (wa_message_id) WHERE wa_message_id IS NOT NULL
+  `);
+  await conn.query(`
+    CREATE INDEX IF NOT EXISTS idx_webhook_inbox_pending
+    ON webhook_inbox (id) WHERE processed_at IS NULL
+  `);
+
+  await conn.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS wa_message_id TEXT NULL`);
+  await conn.query(`ALTER TABLE messages ADD COLUMN IF NOT EXISTS sent_at TIMESTAMPTZ NULL`);
+  await conn.query(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_wa_id
+    ON messages (wa_message_id) WHERE wa_message_id IS NOT NULL
+  `);
+  await conn.query(`CREATE INDEX IF NOT EXISTS idx_messages_session_id ON messages (session_id)`);
+
+  await conn.query(`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS export_state VARCHAR(12) NULL`);
+  await conn.query(
+    `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS export_attempts INT NOT NULL DEFAULT 0`
+  );
 }
 
 const DEFAULT_ORG_ID = 1;
@@ -834,15 +872,21 @@ async function clearSessionBillImage(sessionId) {
   return old;
 }
 
-async function addMessage(session_id, content) {
-  await pool.query("INSERT INTO messages (session_id, content) VALUES ($1, $2)", [
-    session_id,
-    content,
-  ]);
+/** Returns true when a new row was stored, false for a duplicate WhatsApp message id. */
+async function addMessage(session_id, content, { waMessageId = null, sentAt = null } = {}) {
+  const { rows } = await pool.query(
+    `INSERT INTO messages (session_id, content, wa_message_id, sent_at)
+     VALUES ($1, $2, $3, $4)
+     ON CONFLICT (wa_message_id) WHERE wa_message_id IS NOT NULL DO NOTHING
+     RETURNING id`,
+    [session_id, content, waMessageId || null, sentAt || null]
+  );
+  if (!rows.length) return false;
   await pool.query(
-    "UPDATE sessions SET message_count = message_count + 1, status = 'receiving' WHERE id = $1",
+    "UPDATE sessions SET message_count = message_count + 1, status = 'receiving' WHERE id = $1 AND status IN ('started','receiving')",
     [session_id]
   );
+  return true;
 }
 
 async function endSession(session_id, excel_path) {
@@ -850,6 +894,98 @@ async function endSession(session_id, excel_path) {
     "UPDATE sessions SET status = 'excel_ready', excel_path = $1, ended_at = NOW() WHERE id = $2",
     [excel_path, session_id]
   );
+}
+
+/** Closes an active session and queues its Excel export. Returns the row, or null if it was not active. */
+async function markSessionEnding(session_id) {
+  const { rows } = await pool.query(
+    `UPDATE sessions
+     SET status = 'ended', ended_at = NOW(), export_state = 'queued', export_attempts = 0
+     WHERE id = $1 AND status IN ('started','receiving')
+     RETURNING *`,
+    [session_id]
+  );
+  return rows[0] || null;
+}
+
+async function completeExport(session_id, excel_path) {
+  await pool.query(
+    `UPDATE sessions
+     SET status = 'excel_ready', excel_path = $1, export_state = 'done',
+         ended_at = COALESCE(ended_at, NOW())
+     WHERE id = $2`,
+    [excel_path, session_id]
+  );
+}
+
+/** Records a failed export attempt; returns the attempt count so far. */
+async function failExport(session_id, maxAttempts) {
+  const { rows } = await pool.query(
+    `UPDATE sessions
+     SET export_attempts = export_attempts + 1,
+         export_state = CASE WHEN export_attempts + 1 >= $2 THEN 'failed' ELSE 'queued' END
+     WHERE id = $1
+     RETURNING export_attempts, export_state`,
+    [session_id, maxAttempts]
+  );
+  return rows[0] || null;
+}
+
+async function sessionsPendingExport() {
+  const { rows } = await pool.query(
+    "SELECT id FROM sessions WHERE export_state = 'queued' ORDER BY ended_at ASC NULLS FIRST, id ASC"
+  );
+  return rows.map((r) => r.id);
+}
+
+async function getGroupOrgId(group_code) {
+  const { rows } = await pool.query("SELECT org_id FROM groups_table WHERE code = $1", [group_code]);
+  return rows[0]?.org_id ?? null;
+}
+
+/** Stores a raw webhook message. Returns the inbox row, or null when the WhatsApp id was already stored. */
+async function inboxInsert({ waMessageId = null, sender = "", payload }) {
+  const { rows } = await pool.query(
+    `INSERT INTO webhook_inbox (wa_message_id, sender, payload)
+     VALUES ($1, $2, $3)
+     ON CONFLICT (wa_message_id) WHERE wa_message_id IS NOT NULL DO NOTHING
+     RETURNING *`,
+    [waMessageId || null, String(sender || ""), JSON.stringify(payload)]
+  );
+  return rows[0] || null;
+}
+
+async function inboxMarkProcessed(id, error = null) {
+  if (error) {
+    await pool.query(
+      `UPDATE webhook_inbox
+       SET attempts = attempts + 1, last_error = $2,
+           processed_at = CASE WHEN attempts + 1 >= 3 THEN NOW() ELSE NULL END
+       WHERE id = $1`,
+      [id, String(error).slice(0, 1000)]
+    );
+    return;
+  }
+  await pool.query(
+    "UPDATE webhook_inbox SET processed_at = NOW(), attempts = attempts + 1, last_error = NULL WHERE id = $1",
+    [id]
+  );
+}
+
+async function inboxPending() {
+  const { rows } = await pool.query(
+    "SELECT * FROM webhook_inbox WHERE processed_at IS NULL ORDER BY id ASC"
+  );
+  return rows;
+}
+
+async function inboxPrune(days = 7) {
+  const { rowCount } = await pool.query(
+    `DELETE FROM webhook_inbox
+     WHERE processed_at IS NOT NULL AND processed_at < NOW() - ($1 || ' days')::interval`,
+    [String(days)]
+  );
+  return rowCount;
 }
 
 async function getSessions(date, orgId = null) {
@@ -867,7 +1003,7 @@ async function getSessions(date, orgId = null) {
 
 async function getMessages(session_id) {
   const { rows } = await pool.query(
-    "SELECT * FROM messages WHERE session_id = $1 ORDER BY received_at ASC",
+    "SELECT * FROM messages WHERE session_id = $1 ORDER BY COALESCE(sent_at, received_at) ASC, id ASC",
     [session_id]
   );
   return rows;
@@ -1795,6 +1931,15 @@ module.exports = {
   clearSessionBillImage,
   addMessage,
   endSession,
+  markSessionEnding,
+  completeExport,
+  failExport,
+  sessionsPendingExport,
+  getGroupOrgId,
+  inboxInsert,
+  inboxMarkProcessed,
+  inboxPending,
+  inboxPrune,
   getSessions,
   getMessages,
   getTodaySessionForGroup,

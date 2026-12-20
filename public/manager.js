@@ -1,5 +1,3 @@
-const socket = io();
-
 let managersCanEditGroups = false;
 let groupSlotDetailCode = null;
 let billUploadTargetSessionId = null;
@@ -516,10 +514,25 @@ async function changeManagerPassword() {
   showToast("Password changed");
 }
 
-socket.on("dashboard-update", () => {
-  loadDashboard();
-  if (groupSlotDetailCode) reloadGroupSlotsPage();
-});
+function isTabActive(name) {
+  return Boolean(document.getElementById("tab-" + name)?.classList.contains("active"));
+}
+
+/** Live update: reload only what is on screen right now. */
+async function refreshVisibleView() {
+  const slotsPage = document.getElementById("page-group-slots");
+  if (groupSlotDetailCode && slotsPage && !slotsPage.hidden) {
+    await reloadGroupSlotsPage();
+    return;
+  }
+  const jobs = [];
+  if (isTabActive("dashboard")) jobs.push(loadDashboard());
+  if (isTabActive("groups")) jobs.push(loadGroups());
+  if (isTabActive("sessions")) jobs.push(loadSessions());
+  await Promise.all(jobs);
+}
+
+connectLiveUpdates(refreshVisibleView);
 
 document.addEventListener("DOMContentLoaded", async () => {
   const ok = await ensureManager();

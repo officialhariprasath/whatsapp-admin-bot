@@ -1,4 +1,4 @@
-const CACHE_NAME = "billmaster-v16";
+const CACHE_NAME = "billmaster-v17";
 const APP_SHELL = [
   "/",
   "/index.html",
@@ -9,6 +9,7 @@ const APP_SHELL = [
   "/theme.js",
   "/password-toggle.js",
   "/slot-progress.js",
+  "/live-updates.js",
   "/app.js",
   "/agent.js",
   "/manager.js",

@@ -240,4 +240,61 @@ describe("live HEAD (a4106d6) -> multitenant DB migration rehearsal", () => {
     );
     assert.match(rotateOut, /ROTATED_OK:true/);
   });
+
+  it("adds WhatsApp dedupe/send-time/export columns without touching old rows or queuing old exports", async () => {
+    const out = execFileSync(
+      process.execPath,
+      [
+        "-e",
+        `(async () => {
+          const db = require("./db");
+          await db.initTables();
+          await db.initTables();
+          const { rows: cols } = await db.pool.query(
+            "SELECT table_name, column_name FROM information_schema.columns WHERE (table_name = 'messages' AND column_name IN ('wa_message_id','sent_at')) OR (table_name = 'sessions' AND column_name IN ('export_state','export_attempts')) ORDER BY table_name, column_name"
+          );
+          const { rows: inbox } = await db.pool.query("SELECT to_regclass('public.webhook_inbox') AS t");
+          const { rows: oldMsgs } = await db.pool.query("SELECT COUNT(*)::int AS n FROM messages WHERE wa_message_id IS NULL AND sent_at IS NULL");
+          const { rows: exportStates } = await db.pool.query("SELECT COUNT(*)::int AS n FROM sessions WHERE export_state IS NOT NULL");
+          const pendingExports = await db.sessionsPendingExport();
+          const ordered = (await db.getMessages(3)).map((m) => m.content);
+          const first = await db.addMessage(4, "NEW 1", { waMessageId: "wamid.MIG1", sentAt: new Date() });
+          const dup = await db.addMessage(4, "NEW 1", { waMessageId: "wamid.MIG1", sentAt: new Date() });
+          const { rows: s4 } = await db.pool.query("SELECT message_count FROM sessions WHERE id = 4");
+          await db.pool.end();
+          console.log("PIPELINE_JSON:" + JSON.stringify({
+            cols: cols.map((c) => c.table_name + "." + c.column_name),
+            inbox: inbox[0].t,
+            oldMsgs: oldMsgs[0].n,
+            exportStates: exportStates[0].n,
+            pendingExports,
+            ordered,
+            first, dup, count4: s4[0].message_count,
+          }));
+        })().catch((e) => { console.error(e); process.exit(1); });`,
+      ],
+      {
+        cwd: path.join(__dirname, ".."),
+        env: { ...process.env, DATABASE_URL: scratchUrl },
+        encoding: "utf8",
+      }
+    );
+    const line = out.split(/\r?\n/).find((l) => l.startsWith("PIPELINE_JSON:"));
+    assert.ok(line, `Expected PIPELINE_JSON in output, got: ${out}`);
+    const res = JSON.parse(line.slice("PIPELINE_JSON:".length));
+    assert.deepEqual(res.cols, [
+      "messages.sent_at",
+      "messages.wa_message_id",
+      "sessions.export_attempts",
+      "sessions.export_state",
+    ]);
+    assert.equal(res.inbox, "webhook_inbox");
+    assert.equal(res.oldMsgs, 6, "Old messages keep NULL wa id / send time");
+    assert.equal(res.exportStates, 0, "Old sessions must not be queued for Excel export");
+    assert.deepEqual(res.pendingExports, []);
+    assert.deepEqual(res.ordered, ["ABC 554", "DABC 1234", "AB 99"], "Old rows keep arrival order");
+    assert.equal(res.first, true);
+    assert.equal(res.dup, false);
+    assert.equal(res.count4, 1, "Duplicate WhatsApp id must not bump message_count");
+  });
 });

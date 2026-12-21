@@ -1755,7 +1755,19 @@ app.put("/api/sessions/:id/validation/:siNo", resolveUser, requireAdminOrManager
       return res.status(404).json({ error: `SI.No ${siNo} not found in this session` });
     }
     notifyOrg(req.user.orgId);
-    res.json({ success: true, item: result.item, session: result.session });
+    const { excel_path, bill_image_path, model_excel_path, validated_excel_path, ...sessionRest } =
+      result.session || {};
+    res.json({
+      success: true,
+      item: result.item,
+      session: {
+        ...sessionRest,
+        excel_path: Boolean(excel_path),
+        has_excel: Boolean(excel_path),
+        has_bill: Boolean(bill_image_path),
+        has_model_excel: Boolean(model_excel_path || sessionRest.model_uploaded_at),
+      },
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }

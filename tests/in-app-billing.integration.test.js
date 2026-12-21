@@ -335,6 +335,11 @@ describe("in-app billing end-to-end API, ACL, multi-org isolation & edge cases",
     assert.equal(app1.res.status, 200);
     assert.equal(app1.body.item.was_edited, true);
     assert.equal(app1.body.session.approved_si, 1);
+    assert.ok(
+      !/[\\/](exports|uploads)[\\/]/.test(JSON.stringify(app1.body)),
+      "Approval response must not expose server file paths"
+    );
+    assert.equal(app1.body.session.has_model_excel, true);
 
     // SI 2 has 'Na' -> approving raw 'Na' without confirmNa fails with 400 NA_CONFIRM_REQUIRED
     const naUnconfirmed = await api(`/api/sessions/${sessionAId}/validation/2`, {

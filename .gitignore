@@ -8,3 +8,4 @@ exports/*.xlsm
 uploads/
 .DS_Store
 *.log
+scripts/seed-demo-billing.js

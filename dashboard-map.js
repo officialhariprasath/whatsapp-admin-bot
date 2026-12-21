@@ -28,8 +28,19 @@ function sessionFields(session) {
       owner_phone: null,
       created_at: null,
       ended_at: null,
+      has_bill: false,
+      has_model_excel: false,
+      total_si: 0,
+      approved_si: 0,
+      edited_si: 0,
+      is_validated: false,
+      slot_result: null,
     };
   }
+  const hasModel = Boolean(session.model_excel_path || session.model_uploaded_at);
+  const totalSi = Number(session.total_si) || 0;
+  const approvedSi = Number(session.approved_si) || 0;
+  const isValidated = Boolean(session.validated_at) || (hasModel && approvedSi === totalSi);
   return {
     status: session.status,
     session_id: session.id,
@@ -39,6 +50,13 @@ function sessionFields(session) {
     owner_phone: session.owner_phone || null,
     created_at: session.created_at || null,
     ended_at: session.ended_at || null,
+    has_bill: Boolean(session.bill_image_path),
+    has_model_excel: hasModel,
+    total_si: totalSi,
+    approved_si: approvedSi,
+    edited_si: Number(session.edited_si) || 0,
+    is_validated: isValidated,
+    slot_result: session.slot_result || null,
   };
 }
 

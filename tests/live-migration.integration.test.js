@@ -297,4 +297,104 @@ describe("live HEAD (a4106d6) -> multitenant DB migration rehearsal", () => {
     assert.equal(res.dup, false);
     assert.equal(res.count4, 1, "Duplicate WhatsApp id must not bump message_count");
   });
+
+  it("migrates in-app billing tables & columns idempotently and supports SI items, slot results, and rate overrides", async () => {
+    const out = execFileSync(
+      process.execPath,
+      [
+        "-e",
+        `(async () => {
+          const db = require("./db");
+          await db.initTables();
+          await db.initTables(); // idempotency check
+          const { rows: cols } = await db.pool.query(
+            "SELECT column_name FROM information_schema.columns WHERE table_name = 'sessions' AND column_name IN ('model_excel_path','validated_excel_path','model_uploaded_at','validated_at','total_si','approved_si','edited_si') ORDER BY column_name"
+          );
+          const { rows: tbls } = await db.pool.query(
+            "SELECT to_regclass('public.session_si_items') AS si, to_regclass('public.slot_results') AS sr, to_regclass('public.rate_configs') AS rc"
+          );
+          // Default org rate config seeded
+          const defRate = await db.getEffectiveRateConfig(1, "KL-LIVE-01");
+          // Group-specific rate override
+          await db.upsertRateConfig(1, "KL-LIVE-02", { rates: { ...defRate.rates, "1D": 11 }, prizes: defRate.prizes }, "admin");
+          const ovrRate = await db.getEffectiveRateConfig(1, "KL-LIVE-02");
+
+          // Slot result shared across org + date + slot (preserving leading zeros!)
+          await db.upsertSlotResult(1, "2026-12-10", "8pm", "0042", "admin");
+          const sr = await db.getSlotResult(1, "2026-12-10", "8PM");
+          const daySessions = await db.getSessions("2026-12-10", 1);
+
+          // SI items: upload -> approve SI 1 with edit -> re-upload keep_approved
+          await db.replaceSessionSiItems(5, [
+            { si_no: 1, input_text: "BC 04", raw_rows: [{ board: "BC", no: "04", price: 12, set: 1 }], has_na: false },
+            { si_no: 2, input_text: "A 7", raw_rows: [{ board: "A", no: "7", price: 12, set: 2 }], has_na: false },
+          ], { mode: "reset", modelExcelPath: "uploads/model_excels/s5.xlsm" });
+
+          await db.approveSessionSiItem(5, 1, {
+            approvedRows: [{ board: "BC", no: "04", price: 12, set: 5 }],
+            wasEdited: true,
+            approvedBy: "admin",
+          });
+
+          // Re-upload with keep_approved preserves SI 1 approval while updating SI 2 & adding SI 3
+          await db.replaceSessionSiItems(5, [
+            { si_no: 1, input_text: "BC 04", raw_rows: [{ board: "BC", no: "04", price: 12, set: 1 }], has_na: false },
+            { si_no: 2, input_text: "A 7", raw_rows: [{ board: "A", no: "7", price: 12, set: 3 }], has_na: false },
+            { si_no: 3, input_text: "C 2", raw_rows: [{ board: "C", no: "2", price: 12, set: 1 }], has_na: false },
+          ], { mode: "keep_approved", modelExcelPath: "uploads/model_excels/s5_v2.xlsm" });
+
+          const siItems = await db.getSessionSiItems(5);
+          const s5 = await db.getSessionById(5);
+          const files = await db.getOrgSessionFiles(1);
+          await db.pool.end();
+          console.log("BILLING_MIG_JSON:" + JSON.stringify({
+            cols: cols.map((c) => c.column_name),
+            tbls: tbls[0],
+            rate1DDefault: defRate.rates["1D"],
+            rate1DOverride: ovrRate.rates["1D"],
+            slotResult: sr?.result_4d,
+            sessionSlotResult: daySessions[0]?.slot_result,
+            siCount: siItems.length,
+            si1Approved: siItems[0].is_approved,
+            si1Set: siItems[0].approved_rows[0].set,
+            si2Set: siItems[1].raw_rows[0].set,
+            s5Totals: { total: s5.total_si, approved: s5.approved_si, edited: s5.edited_si },
+            hasModelPathInOrgFiles: files.some((f) => f.model_excel_path === "uploads/model_excels/s5_v2.xlsm"),
+          }));
+        })().catch((e) => { console.error(e); process.exit(1); });`,
+      ],
+      {
+        cwd: path.join(__dirname, ".."),
+        env: { ...process.env, DATABASE_URL: scratchUrl },
+        encoding: "utf8",
+      }
+    );
+    const line = out.split(/\r?\n/).find((l) => l.startsWith("BILLING_MIG_JSON:"));
+    assert.ok(line, `Expected BILLING_MIG_JSON in output, got: ${out}`);
+    const res = JSON.parse(line.slice("BILLING_MIG_JSON:".length));
+    assert.deepEqual(res.cols, [
+      "approved_si",
+      "edited_si",
+      "model_excel_path",
+      "model_uploaded_at",
+      "total_si",
+      "validated_at",
+      "validated_excel_path",
+    ]);
+    assert.deepEqual(res.tbls, {
+      si: "session_si_items",
+      sr: "slot_results",
+      rc: "rate_configs",
+    });
+    assert.equal(res.rate1DDefault, 10.4);
+    assert.equal(res.rate1DOverride, 11);
+    assert.equal(res.slotResult, "0042");
+    assert.equal(res.sessionSlotResult, "0042");
+    assert.equal(res.siCount, 3);
+    assert.equal(res.si1Approved, true);
+    assert.equal(res.si1Set, 5);
+    assert.equal(res.si2Set, 3);
+    assert.deepEqual(res.s5Totals, { total: 3, approved: 1, edited: 1 });
+    assert.equal(res.hasModelPathInOrgFiles, true);
+  });
 });

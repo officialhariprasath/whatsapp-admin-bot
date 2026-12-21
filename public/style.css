@@ -2236,3 +2236,648 @@ input[type="date"]:focus {
 @media (prefers-reduced-motion: reduce) {
   .live-dot { animation: none; }
 }
+
+/* ============================================================
+   In-App Billing: Slot Results, RunValidation Workspace, Final Bill & KL Report
+   ============================================================ */
+
+.modal-overlay {
+  display: none;
+  position: fixed;
+  inset: 0;
+  background: var(--overlay);
+  z-index: 250;
+  align-items: center;
+  justify-content: center;
+  backdrop-filter: blur(6px);
+  padding: 16px;
+}
+
+.modal-overlay.show {
+  display: flex;
+}
+
+#inAppFinalBillModal,
+#inAppSlotResultModal,
+#inAppReuploadModeModal {
+  z-index: 320;
+}
+
+.modal-card {
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  width: 100%;
+  max-width: 520px;
+  max-height: 92vh;
+  overflow-y: auto;
+  box-shadow: var(--shadow-lg);
+  animation: modalIn 0.2s ease;
+}
+
+.modal-card.modal-sm { max-width: 420px; }
+.modal-card.modal-lg { max-width: 720px; }
+
+.btn-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  color: var(--text-muted);
+  cursor: pointer;
+}
+
+.btn-icon:hover { color: var(--text); border-color: var(--primary); }
+
+.btn-outline {
+  background: var(--card);
+  color: var(--text);
+  border: 1px solid var(--border);
+}
+
+.btn-outline:hover:not(:disabled) {
+  border-color: var(--primary);
+  color: var(--primary);
+}
+
+.btn-ghost {
+  background: transparent;
+  color: var(--text-muted);
+  border: 1px solid transparent;
+}
+
+.btn-ghost:hover:not(:disabled) {
+  background: var(--nav-hover);
+  color: var(--text);
+}
+
+.input {
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.9rem;
+}
+
+.input-sm { padding: 6px 9px; font-size: 0.85rem; }
+
+.field-label {
+  display: block;
+  font-size: 0.8rem;
+  font-weight: 700;
+  color: var(--text-muted);
+  margin-bottom: 4px;
+}
+
+.badge-success { background: color-mix(in srgb, var(--success) 15%, var(--card)); color: var(--success); }
+.badge-warn { background: color-mix(in srgb, var(--warning) 16%, var(--card)); color: var(--warning); }
+.badge-info { background: var(--primary-soft); color: var(--primary); }
+.badge-danger { background: color-mix(in srgb, var(--danger) 15%, var(--card)); color: var(--danger); }
+.badge-primary { background: var(--primary); color: #ffffff; }
+
+.kl-report-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 12px;
+  margin-bottom: 16px;
+}
+
+.kl-report-toolbar .form-group { margin: 0; min-width: 140px; }
+
+.kl-slot-results-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px 16px;
+  margin-bottom: 16px;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow);
+}
+
+.kl-srb-label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  font-size: 0.9rem;
+  color: var(--text);
+}
+
+.kl-srb-label i { color: var(--warning); }
+
+.kl-srb-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.kl-slot-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  color: var(--text);
+  font-family: inherit;
+  font-size: 0.82rem;
+  cursor: pointer;
+  transition: border-color 0.15s ease, transform 0.12s ease;
+}
+
+.kl-slot-pill:not(:disabled):hover {
+  border-color: var(--primary);
+  transform: translateY(-1px);
+}
+
+.kl-slot-pill-set {
+  background: color-mix(in srgb, var(--success) 10%, var(--card));
+  border-color: color-mix(in srgb, var(--success) 35%, var(--border));
+}
+
+.kl-sp-name { font-weight: 700; color: var(--text-muted); }
+.kl-sp-val { font-size: 0.92rem; letter-spacing: 0.04em; color: var(--text); }
+.kl-sp-set { color: var(--primary); font-weight: 600; }
+.kl-sp-ico { font-size: 0.7rem; color: var(--text-muted); }
+
+.kl-session-actions {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.kl-btn-warn {
+  border-color: var(--warning) !important;
+  color: var(--warning) !important;
+}
+
+/* Validation Workspace Modal */
+.kl-val-overlay { padding: 14px; }
+body:has(.kl-val-overlay.show) { overflow: hidden; }
+
+.modal-card.kl-val-card {
+  width: min(1180px, calc(100vw - 28px));
+  max-width: none;
+  height: min(860px, calc(100dvh - 28px));
+  max-height: calc(100dvh - 28px);
+  display: flex;
+  flex-direction: column;
+  padding: 0;
+  overflow: hidden;
+}
+
+.kl-val-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--table-head);
+  flex-shrink: 0;
+}
+
+.kl-val-header > div:first-child { min-width: 0; flex: 1 1 auto; }
+
+.kl-val-header h3 {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.kl-val-header .btn-icon { flex-shrink: 0; }
+
+.kl-val-progress-wrap {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 5px;
+  min-width: 180px;
+  margin-left: auto;
+}
+
+.kl-val-prog-badge { font-size: 0.8rem; font-weight: 700; color: var(--text); }
+
+.kl-val-prog-track {
+  width: 180px;
+  height: 7px;
+  border-radius: 999px;
+  background: var(--border);
+  overflow: hidden;
+}
+
+.kl-val-prog-fill {
+  height: 100%;
+  background: var(--success);
+  transition: width 0.2s ease;
+}
+
+.kl-val-filters {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 10px 20px;
+  border-bottom: 1px solid var(--border);
+  background: var(--card);
+  flex-shrink: 0;
+}
+
+#klValCompleteBanner { flex-shrink: 0; }
+
+.kl-filter-chip {
+  padding: 5px 12px;
+  border-radius: var(--radius-pill);
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  color: var(--text-muted);
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.kl-filter-chip.active {
+  background: var(--primary);
+  border-color: var(--primary);
+  color: #ffffff;
+}
+
+.kl-val-done-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 10px 20px;
+  background: color-mix(in srgb, var(--success) 12%, var(--card));
+  border-bottom: 1px solid color-mix(in srgb, var(--success) 30%, var(--border));
+  font-size: 0.88rem;
+}
+
+.kl-val-done-banner i { color: var(--success); margin-right: 6px; }
+.kl-val-done-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+
+.kl-val-split {
+  display: grid;
+  grid-template-columns: minmax(260px, 36%) minmax(0, 1fr);
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.kl-val-left {
+  padding: 16px 20px;
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  min-width: 0;
+  min-height: 0;
+}
+
+.kl-val-si-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.kl-val-badges { display: flex; flex-wrap: wrap; gap: 6px; }
+
+.kl-val-msg-box {
+  flex: 1 1 auto;
+  min-height: 120px;
+  margin: 0;
+  padding: 14px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--input-bg);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.95rem;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  word-break: break-word;
+  overflow-y: auto;
+}
+
+.kl-val-shortcut-hint kbd {
+  padding: 2px 6px;
+  border-radius: 4px;
+  border: 1px solid var(--border);
+  background: var(--table-head);
+  font-size: 0.75rem;
+}
+
+.kl-val-right {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-width: 0;
+  min-height: 0;
+}
+
+.kl-val-rows-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  padding: 12px 20px;
+  border-bottom: 1px solid var(--border);
+  flex-shrink: 0;
+}
+
+.kl-val-rows-head > strong { white-space: nowrap; }
+
+.kl-val-rows-scroll {
+  flex: 1 1 auto;
+  overflow: auto;
+  min-height: 0;
+  padding: 12px 20px;
+}
+
+.kl-val-table {
+  width: 100%;
+  min-width: 440px;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+.kl-val-table th { position: sticky; top: 0; z-index: 1; white-space: nowrap; }
+
+.kl-val-table th,
+.kl-val-table td {
+  padding: 8px 10px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: middle;
+}
+
+.kl-val-table th {
+  font-size: 0.78rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  background: var(--table-head);
+}
+
+.kl-col-idx { width: 38px; color: var(--text-muted); font-weight: 600; }
+.kl-code-no { font-weight: 700; font-size: 0.95rem; letter-spacing: 0.05em; }
+.kl-row-na { background: color-mix(in srgb, var(--danger) 10%, var(--card)); }
+.kl-inp-no, .kl-inp-price, .kl-inp-set { max-width: 100px; }
+.kl-inp-board { min-width: 96px; }
+.kl-del-row-btn { color: var(--danger); }
+
+.kl-empty-rows-box {
+  padding: 32px 16px;
+  text-align: center;
+  color: var(--text-muted);
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+}
+
+.kl-val-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 14px 20px;
+  border-top: 1px solid var(--border);
+  background: var(--table-head);
+  flex-shrink: 0;
+}
+
+.kl-val-footer-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.kl-val-footer .btn { white-space: nowrap; }
+
+/* Final Bill Card */
+.kl-bill-modal-card { max-width: 680px; }
+
+.kl-bill-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.kl-bill-right-actions { display: flex; gap: 8px; margin-left: auto; }
+
+.kl-bill-card {
+  border: 1.5px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: var(--card);
+}
+
+.kl-bill-preview-banner {
+  padding: 8px 14px;
+  background: color-mix(in srgb, var(--warning) 15%, var(--card));
+  color: var(--warning);
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.kl-bill-header {
+  background: linear-gradient(135deg, #1e3a8a, #2563eb);
+  color: #ffffff;
+  padding: 14px 18px;
+}
+
+.kl-bill-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 12px;
+}
+
+.kl-bill-title { font-size: 1.1rem; font-weight: 800; }
+.kl-bill-slot-tag { font-size: 0.82rem; opacity: 0.9; font-weight: 600; }
+
+.kl-bill-meta-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  background: rgba(255, 255, 255, 0.12);
+  padding: 10px 12px;
+  border-radius: 10px;
+}
+
+.kl-meta-lbl { display: block; font-size: 0.72rem; text-transform: uppercase; opacity: 0.8; }
+.kl-meta-val { font-size: 1.02rem; margin-top: 2px; }
+
+.kl-bill-result-pill {
+  display: inline-block;
+  padding: 2px 10px;
+  border-radius: 6px;
+  background: #fef08a;
+  color: #991b1b;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+}
+
+.kl-bill-result-pending { font-size: 0.85rem; opacity: 0.9; }
+
+.kl-bill-table-wrap { overflow-x: auto; }
+
+.kl-bill-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.88rem;
+}
+
+.kl-bill-table th,
+.kl-bill-table td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.kl-bill-table thead th {
+  background: var(--table-head);
+  font-weight: 700;
+  color: var(--text-muted);
+  text-align: left;
+}
+
+.kl-col-num { text-align: right !important; font-variant-numeric: tabular-nums; }
+.kl-col-ticket { font-weight: 700; }
+.kl-row-zero td { color: var(--text-muted); opacity: 0.65; }
+.kl-pos { color: var(--success) !important; font-weight: 700; }
+.kl-neg { color: var(--danger) !important; font-weight: 700; }
+
+.kl-bill-subtotal td {
+  background: color-mix(in srgb, var(--success) 10%, var(--table-head));
+  font-weight: 800;
+  font-size: 0.94rem;
+  border-top: 2px solid var(--border);
+  border-bottom: 0;
+}
+
+/* Mobile responsiveness for Validation Workspace */
+@media (max-width: 1024px) {
+  .kl-val-split { grid-template-columns: minmax(220px, 34%) minmax(0, 1fr); }
+  .kl-val-progress-wrap { min-width: 140px; }
+  .kl-val-prog-track { width: 140px; }
+}
+
+@media (max-height: 640px) and (min-width: 821px) {
+  .kl-val-header { padding: 10px 20px; }
+  .kl-val-filters { padding: 6px 20px; }
+  .kl-val-left { padding: 10px 20px; }
+  .kl-val-msg-box { min-height: 80px; }
+  .kl-val-shortcut-hint { display: none; }
+  .kl-val-footer { padding: 8px 20px; }
+}
+
+@media (max-width: 820px) {
+  .kl-val-overlay { padding: 0; }
+  .modal-card.kl-val-card {
+    width: 100vw;
+    height: 100dvh;
+    max-height: 100dvh;
+    border-radius: 0;
+    border: 0;
+  }
+  .kl-val-header { padding: 12px 14px; gap: 10px; }
+  .kl-val-header h3 { font-size: 1.02rem; }
+  .kl-val-progress-wrap { min-width: 0; }
+  .kl-val-prog-track { width: 90px; }
+  .kl-val-prog-badge { font-size: 0.72rem; white-space: nowrap; }
+  .kl-val-filters {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    padding: 8px 14px;
+    scrollbar-width: none;
+  }
+  .kl-val-filters::-webkit-scrollbar { display: none; }
+  .kl-filter-chip { flex-shrink: 0; }
+  .kl-val-split {
+    display: flex;
+    flex-direction: column;
+    overflow-y: auto;
+  }
+  .kl-val-left {
+    flex-shrink: 0;
+    border-right: 0;
+    border-bottom: 1px solid var(--border);
+    padding: 12px 14px;
+    overflow: visible;
+  }
+  .kl-val-msg-box { flex: none; min-height: 0; max-height: 30vh; }
+  .kl-val-shortcut-hint { display: none; }
+  .kl-val-right { flex-shrink: 0; overflow: visible; }
+  .kl-val-rows-head { padding: 10px 14px; }
+  .kl-val-rows-scroll { overflow-x: auto; overflow-y: visible; padding: 10px 14px; }
+  .kl-val-table { min-width: 0; }
+  .kl-val-table th { position: static; }
+  .kl-val-table th,
+  .kl-val-table td { padding: 7px 6px; }
+  .kl-inp-board { min-width: 72px; }
+  .kl-inp-no, .kl-inp-price, .kl-inp-set { max-width: 76px; min-width: 56px; }
+  .kl-val-footer {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+    padding: 10px 14px calc(10px + env(safe-area-inset-bottom));
+  }
+  .kl-val-footer-right { display: contents; }
+  .kl-val-footer #klValApproveBtn { grid-column: 1 / -1; order: -1; }
+  .kl-val-footer .btn { width: 100%; justify-content: center; padding-left: 8px; padding-right: 8px; }
+}
+
+@media (max-width: 420px) {
+  .kl-val-rows-scroll { padding: 8px 10px; }
+  .kl-val-table th,
+  .kl-val-table td { padding: 6px 3px; }
+  .kl-val-table th { font-size: 0.7rem; letter-spacing: 0; }
+  .kl-col-idx { width: 22px; }
+  .kl-val-table .input-sm { padding-left: 6px; padding-right: 4px; }
+  .kl-inp-board { min-width: 0; width: 68px; }
+  .kl-inp-no, .kl-inp-price, .kl-inp-set { min-width: 0; width: 52px; max-width: 52px; }
+  .kl-del-row-btn { width: 30px; height: 30px; }
+}
+
+@media (max-width: 380px) {
+  .kl-val-progress-wrap { display: none; }
+}
+
+@media print {
+  body:has(#inAppFinalBillModal.show) * { visibility: hidden !important; }
+  body:has(#inAppFinalBillModal.show) #inAppFinalBillModal,
+  body:has(#inAppFinalBillModal.show) #inAppFinalBillModal #klBillPrintableArea,
+  body:has(#inAppFinalBillModal.show) #inAppFinalBillModal #klBillPrintableArea * {
+    visibility: visible !important;
+  }
+  body:has(#inAppFinalBillModal.show) #inAppFinalBillModal {
+    position: absolute !important;
+    inset: 0 !important;
+    background: #ffffff !important;
+  }
+}
+

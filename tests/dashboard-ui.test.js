@@ -53,3 +53,45 @@ describe("add group is a popup dialog on every screen size", () => {
     assert.doesNotMatch(js, /placeAddGroupForm/);
   });
 });
+
+describe("in-app billing portal wiring & role separation", () => {
+  it("loads final-bill.js and validation-modal.js across Admin, Manager, and Agent portals and precaches in sw.js v18", () => {
+    for (const file of ["index.html", "manager.html", "agent.html"]) {
+      const html = read(file);
+      assert.match(html, /<script src="\/final-bill\.js"><\/script>/);
+      assert.match(html, /<script src="\/validation-modal\.js"><\/script>/);
+    }
+    const sw = read("sw.js");
+    assert.match(sw, /billmaster-v18/);
+    assert.match(sw, /"\/final-bill\.js"/);
+    assert.match(sw, /"\/validation-modal\.js"/);
+  });
+
+  it("exposes KL Report tab and Rate Settings strictly in Admin portal, never in Manager or Agent portals", () => {
+    const adminHtml = read("index.html");
+    assert.match(adminHtml, /data-tab="klreport"/);
+    assert.match(adminHtml, /id="tab-klreport"/);
+    assert.match(adminHtml, /data-settings-panel="rates"/);
+
+    const mgrHtml = read("manager.html");
+    assert.doesNotMatch(mgrHtml, /klreport/i);
+
+    const agtHtml = read("agent.html");
+    assert.doesNotMatch(agtHtml, /klreport/i);
+
+    // Non-negotiable: /login.html never mentions superadmin
+    const loginHtml = read("login.html");
+    assert.doesNotMatch(loginHtml, /superadmin/i);
+  });
+
+  it("wires Slot Results bar in Admin & Manager and Final Bill actions in Agent portal", () => {
+    for (const file of ["index.html", "manager.html"]) {
+      const html = read(file);
+      assert.match(html, /id="dashboardSlotResultsBar"/);
+      assert.match(html, /id="groupSlotsResultsBar"/);
+    }
+    const agentJs = read("agent.js");
+    assert.match(agentJs, /renderSessionBillingActionsHtml/);
+    assert.match(agentJs, /bindBillingActionDelegation/);
+  });
+});

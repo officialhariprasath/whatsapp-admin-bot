@@ -2,6 +2,7 @@ const { Pool, Client } = require("pg");
 require("dotenv").config();
 const { canonicalPhone, normalizePhoneDigits } = require("./phone");
 const { hashPassword, isBcryptHash } = require("./auth");
+const { DEFAULT_RATE_CONFIG } = require("./kl-engine");
 
 function phoneMatchKey(phone) {
   const canonical = canonicalPhone(phone);
@@ -311,6 +312,7 @@ async function initTables() {
     `);
 
     await initWebhookPipeline(conn);
+    await initBillingTables(conn);
 
     const { rows: pickRows } = await conn.query(
       "SELECT phone, group_code FROM whatsapp_picks"
@@ -368,6 +370,127 @@ async function initWebhookPipeline(conn) {
   await conn.query(`ALTER TABLE sessions ADD COLUMN IF NOT EXISTS export_state VARCHAR(12) NULL`);
   await conn.query(
     `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS export_attempts INT NOT NULL DEFAULT 0`
+  );
+}
+
+async function initBillingTables(conn) {
+  await conn.query(
+    `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS model_excel_path VARCHAR(512) DEFAULT NULL`
+  );
+  await conn.query(
+    `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS validated_excel_path VARCHAR(512) DEFAULT NULL`
+  );
+  await conn.query(
+    `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS model_uploaded_at TIMESTAMPTZ DEFAULT NULL`
+  );
+  await conn.query(
+    `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS validated_at TIMESTAMPTZ DEFAULT NULL`
+  );
+  await conn.query(
+    `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS total_si INT NOT NULL DEFAULT 0`
+  );
+  await conn.query(
+    `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS approved_si INT NOT NULL DEFAULT 0`
+  );
+  await conn.query(
+    `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS edited_si INT NOT NULL DEFAULT 0`
+  );
+
+  await conn.query(`
+    CREATE TABLE IF NOT EXISTS session_si_items (
+      id SERIAL PRIMARY KEY,
+      session_id INT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+      si_no INT NOT NULL,
+      input_text TEXT NOT NULL DEFAULT '',
+      confidence VARCHAR(32) DEFAULT NULL,
+      raw_rows JSONB NOT NULL DEFAULT '[]'::jsonb,
+      approved_rows JSONB DEFAULT NULL,
+      is_approved BOOLEAN NOT NULL DEFAULT FALSE,
+      was_edited BOOLEAN NOT NULL DEFAULT FALSE,
+      has_na BOOLEAN NOT NULL DEFAULT FALSE,
+      approved_by VARCHAR(80) DEFAULT NULL,
+      approved_at TIMESTAMPTZ DEFAULT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (session_id, si_no)
+    )
+  `);
+  await conn.query(
+    `CREATE INDEX IF NOT EXISTS idx_session_si_items_session ON session_si_items(session_id, si_no)`
+  );
+
+  await conn.query(`
+    CREATE TABLE IF NOT EXISTS slot_results (
+      id SERIAL PRIMARY KEY,
+      org_id INT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      result_date DATE NOT NULL,
+      slot VARCHAR(20) NOT NULL,
+      result_4d VARCHAR(16) NOT NULL,
+      updated_by VARCHAR(80) DEFAULT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      UNIQUE (org_id, result_date, slot)
+    )
+  `);
+  await conn.query(
+    `CREATE INDEX IF NOT EXISTS idx_slot_results_lookup ON slot_results(org_id, result_date, slot)`
+  );
+
+  await conn.query(`
+    CREATE TABLE IF NOT EXISTS rate_configs (
+      id SERIAL PRIMARY KEY,
+      org_id INT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      group_code VARCHAR(50) DEFAULT NULL REFERENCES groups_table(code) ON UPDATE CASCADE ON DELETE CASCADE,
+      rates JSONB NOT NULL,
+      prizes JSONB NOT NULL,
+      updated_by VARCHAR(80) DEFAULT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  // Idempotently upgrade group_code foreign keys to ON UPDATE CASCADE ON DELETE CASCADE so group rename never violates FK
+  await conn.query(`
+    DO $$
+    DECLARE
+      rec RECORD;
+    BEGIN
+      FOR rec IN
+        SELECT c.conname, t.relname AS tbl
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_class ft ON ft.oid = c.confrelid
+        JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = ANY(c.conkey)
+        WHERE c.contype = 'f'
+          AND ft.relname = 'groups_table'
+          AND a.attname = 'group_code'
+          AND t.relname IN ('sessions', 'group_agents', 'group_managers', 'rate_configs')
+          AND c.confupdtype <> 'c'
+      LOOP
+        EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I', rec.tbl, rec.conname);
+        EXECUTE format(
+          'ALTER TABLE %I ADD CONSTRAINT %I FOREIGN KEY (group_code) REFERENCES groups_table(code) ON UPDATE CASCADE ON DELETE CASCADE',
+          rec.tbl,
+          rec.conname
+        );
+      END LOOP;
+    END $$;
+  `);
+  await conn.query(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_rate_configs_org_default
+    ON rate_configs (org_id) WHERE group_code IS NULL
+  `);
+  await conn.query(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_rate_configs_org_group
+    ON rate_configs (org_id, group_code) WHERE group_code IS NOT NULL
+  `);
+
+  // Seed org-wide default rate config for any organization missing one
+  await conn.query(
+    `INSERT INTO rate_configs (org_id, group_code, rates, prizes)
+     SELECT o.id, NULL, $1::jsonb, $2::jsonb
+     FROM organizations o
+     WHERE NOT EXISTS (
+       SELECT 1 FROM rate_configs rc WHERE rc.org_id = o.id AND rc.group_code IS NULL
+     )`,
+    [JSON.stringify(DEFAULT_RATE_CONFIG.rates), JSON.stringify(DEFAULT_RATE_CONFIG.prizes)]
   );
 }
 
@@ -721,30 +844,13 @@ async function addGroup(code, times, agentIds = [], managerIds = [], orgId = DEF
 }
 
 async function updateGroup(oldCode, newCode, times, agentIds, managerIds) {
-  const client = await pool.connect();
-  try {
-    await client.query("BEGIN");
-    if (oldCode !== newCode) {
-      await client.query("UPDATE group_agents SET group_code = $1 WHERE group_code = $2", [
-        newCode,
-        oldCode,
-      ]);
-      await client.query("UPDATE group_managers SET group_code = $1 WHERE group_code = $2", [
-        newCode,
-        oldCode,
-      ]);
-    }
-    await client.query("UPDATE groups_table SET code = $1, times = $2::jsonb WHERE code = $3", [
-      newCode,
-      JSON.stringify(times),
-      oldCode,
-    ]);
-    await client.query("COMMIT");
-  } catch (e) {
-    await client.query("ROLLBACK");
-    throw e;
-  } finally {
-    client.release();
+  await pool.query("UPDATE groups_table SET code = $1, times = $2::jsonb WHERE code = $3", [
+    newCode,
+    JSON.stringify(times),
+    oldCode,
+  ]);
+  if (oldCode !== newCode) {
+    await pool.query("UPDATE sessions SET validated_excel_path = NULL WHERE group_code = $1", [newCode]);
   }
   if (agentIds !== undefined) {
     await setGroupAgents(newCode, agentIds);
@@ -852,7 +958,17 @@ async function getSessionByKey(group_code, slot, session_date) {
 }
 
 async function getSessionById(id) {
-  const { rows } = await pool.query("SELECT * FROM sessions WHERE id = $1", [id]);
+  const { rows } = await pool.query(
+    `SELECT s.*, g.org_id AS org_id, sr.result_4d AS slot_result
+     FROM sessions s
+     INNER JOIN groups_table g ON g.code = s.group_code
+     LEFT JOIN slot_results sr
+       ON sr.org_id = g.org_id
+      AND sr.result_date = s.session_date
+      AND UPPER(sr.slot) = UPPER(s.slot)
+     WHERE s.id = $1`,
+    [id]
+  );
   return rows[0] || null;
 }
 
@@ -989,7 +1105,15 @@ async function inboxPrune(days = 7) {
 }
 
 async function getSessions(date, orgId = null) {
-  let sql = "SELECT s.* FROM sessions s INNER JOIN groups_table g ON g.code = s.group_code WHERE 1=1";
+  let sql = `
+    SELECT s.*, g.org_id AS org_id, sr.result_4d AS slot_result
+    FROM sessions s
+    INNER JOIN groups_table g ON g.code = s.group_code
+    LEFT JOIN slot_results sr
+      ON sr.org_id = g.org_id
+     AND sr.result_date = s.session_date
+     AND UPPER(sr.slot) = UPPER(s.slot)
+    WHERE 1=1`;
   const params = [];
   if (date) {
     params.push(date);
@@ -1020,7 +1144,15 @@ async function getTodaySessionForGroup(group_code, session_date) {
 
 async function getSessionsByGroup(group_code) {
   const { rows } = await pool.query(
-    "SELECT * FROM sessions WHERE group_code = $1 ORDER BY session_date DESC, created_at DESC",
+    `SELECT s.*, g.org_id AS org_id, sr.result_4d AS slot_result
+     FROM sessions s
+     INNER JOIN groups_table g ON g.code = s.group_code
+     LEFT JOIN slot_results sr
+       ON sr.org_id = g.org_id
+      AND sr.result_date = s.session_date
+      AND UPPER(sr.slot) = UPPER(s.slot)
+     WHERE s.group_code = $1
+     ORDER BY s.session_date DESC, s.created_at DESC`,
     [group_code]
   );
   return rows;
@@ -1030,7 +1162,13 @@ async function getSessionsByDate(session_date, orgId = null) {
   const params = [session_date];
   const filter = orgFilter("g", orgId, params);
   const { rows } = await pool.query(
-    `SELECT s.* FROM sessions s INNER JOIN groups_table g ON g.code = s.group_code
+    `SELECT s.*, g.org_id AS org_id, sr.result_4d AS slot_result
+     FROM sessions s
+     INNER JOIN groups_table g ON g.code = s.group_code
+     LEFT JOIN slot_results sr
+       ON sr.org_id = g.org_id
+      AND sr.result_date = s.session_date
+      AND UPPER(sr.slot) = UPPER(s.slot)
      WHERE s.session_date = $1${filter}
      ORDER BY s.group_code ASC, s.slot ASC`,
     params
@@ -1063,9 +1201,15 @@ async function getGroupStats(code, session_date) {
 
 async function getSessionsForGroupAndDate(group_code, session_date) {
   const { rows } = await pool.query(
-    `SELECT * FROM sessions
-     WHERE group_code = $1 AND session_date = $2::date
-     ORDER BY slot ASC, created_at DESC`,
+    `SELECT s.*, g.org_id AS org_id, sr.result_4d AS slot_result
+     FROM sessions s
+     INNER JOIN groups_table g ON g.code = s.group_code
+     LEFT JOIN slot_results sr
+       ON sr.org_id = g.org_id
+      AND sr.result_date = s.session_date
+      AND UPPER(sr.slot) = UPPER(s.slot)
+     WHERE s.group_code = $1 AND s.session_date = $2::date
+     ORDER BY s.slot ASC, s.created_at DESC`,
     [group_code, session_date]
   );
   return rows;
@@ -1139,8 +1283,14 @@ async function getDashboardStatsForAgent(agentId, session_date) {
 async function getSessionsForAgent(agentId, date) {
   if (date) {
     const { rows } = await pool.query(
-      `SELECT s.* FROM sessions s
+      `SELECT s.*, g.org_id AS org_id, sr.result_4d AS slot_result
+       FROM sessions s
        INNER JOIN group_agents ga ON ga.group_code = s.group_code AND ga.agent_id = $1
+       INNER JOIN groups_table g ON g.code = s.group_code
+       LEFT JOIN slot_results sr
+         ON sr.org_id = g.org_id
+        AND sr.result_date = s.session_date
+        AND UPPER(sr.slot) = UPPER(s.slot)
        WHERE s.session_date = $2::date
        ORDER BY s.created_at DESC`,
       [agentId, date]
@@ -1148,8 +1298,14 @@ async function getSessionsForAgent(agentId, date) {
     return rows;
   }
   const { rows } = await pool.query(
-    `SELECT s.* FROM sessions s
+    `SELECT s.*, g.org_id AS org_id, sr.result_4d AS slot_result
+     FROM sessions s
      INNER JOIN group_agents ga ON ga.group_code = s.group_code AND ga.agent_id = $1
+     INNER JOIN groups_table g ON g.code = s.group_code
+     LEFT JOIN slot_results sr
+       ON sr.org_id = g.org_id
+      AND sr.result_date = s.session_date
+      AND UPPER(sr.slot) = UPPER(s.slot)
      ORDER BY s.created_at DESC`,
     [agentId]
   );
@@ -1206,8 +1362,14 @@ async function getDashboardStatsForManager(managerId, session_date) {
 async function getSessionsForManager(managerId, date) {
   if (date) {
     const { rows } = await pool.query(
-      `SELECT s.* FROM sessions s
+      `SELECT s.*, g.org_id AS org_id, sr.result_4d AS slot_result
+       FROM sessions s
        INNER JOIN group_managers gm ON gm.group_code = s.group_code AND gm.manager_id = $1
+       INNER JOIN groups_table g ON g.code = s.group_code
+       LEFT JOIN slot_results sr
+         ON sr.org_id = g.org_id
+        AND sr.result_date = s.session_date
+        AND UPPER(sr.slot) = UPPER(s.slot)
        WHERE s.session_date = $2::date
        ORDER BY s.created_at DESC`,
       [managerId, date]
@@ -1215,8 +1377,14 @@ async function getSessionsForManager(managerId, date) {
     return rows;
   }
   const { rows } = await pool.query(
-    `SELECT s.* FROM sessions s
+    `SELECT s.*, g.org_id AS org_id, sr.result_4d AS slot_result
+     FROM sessions s
      INNER JOIN group_managers gm ON gm.group_code = s.group_code AND gm.manager_id = $1
+     INNER JOIN groups_table g ON g.code = s.group_code
+     LEFT JOIN slot_results sr
+       ON sr.org_id = g.org_id
+      AND sr.result_date = s.session_date
+      AND UPPER(sr.slot) = UPPER(s.slot)
      ORDER BY s.created_at DESC`,
     [managerId]
   );
@@ -1525,7 +1693,7 @@ async function resetDatabase() {
   const conn = await pool.connect();
   try {
     await conn.query(
-      "TRUNCATE messages, sessions, group_managers, group_agents, managers, agents, groups_table RESTART IDENTITY CASCADE"
+      "TRUNCATE session_si_items, slot_results, messages, sessions, group_managers, group_agents, managers, agents, groups_table RESTART IDENTITY CASCADE"
     );
   } finally {
     conn.release();
@@ -1536,7 +1704,7 @@ async function resetDatabase() {
 async function getOrgSessionFiles(orgId) {
   const { rows } = await pool.query(
     `SELECT s.id, s.group_code, s.session_date::text AS session_date, s.slot,
-       s.bill_image_path, s.excel_path
+       s.bill_image_path, s.excel_path, s.model_excel_path, s.validated_excel_path
      FROM sessions s INNER JOIN groups_table g ON g.code = s.group_code
      WHERE g.org_id = $1`,
     [orgId]
@@ -1548,6 +1716,13 @@ async function resetOrgData(orgId) {
   const conn = await pool.connect();
   try {
     await conn.query("BEGIN");
+    await conn.query("DELETE FROM slot_results WHERE org_id = $1", [orgId]);
+    await conn.query("DELETE FROM rate_configs WHERE org_id = $1", [orgId]);
+    await conn.query(
+      `INSERT INTO rate_configs (org_id, group_code, rates, prizes)
+       VALUES ($1, NULL, $2::jsonb, $3::jsonb)`,
+      [orgId, JSON.stringify(DEFAULT_RATE_CONFIG.rates), JSON.stringify(DEFAULT_RATE_CONFIG.prizes)]
+    );
     await conn.query("DELETE FROM groups_table WHERE org_id = $1", [orgId]);
     await conn.query("DELETE FROM agents WHERE org_id = $1", [orgId]);
     await conn.query("DELETE FROM managers WHERE org_id = $1", [orgId]);
@@ -1609,7 +1784,14 @@ async function createOrganization({ name, slug, planId = null }) {
     `INSERT INTO organizations (name, slug, plan_id) VALUES ($1, $2, $3) RETURNING *`,
     [name, slug, planId]
   );
-  return rows[0];
+  const org = rows[0];
+  await pool.query(
+    `INSERT INTO rate_configs (org_id, group_code, rates, prizes)
+     VALUES ($1, NULL, $2::jsonb, $3::jsonb)
+     ON CONFLICT DO NOTHING`,
+    [org.id, JSON.stringify(DEFAULT_RATE_CONFIG.rates), JSON.stringify(DEFAULT_RATE_CONFIG.prizes)]
+  );
+  return org;
 }
 
 async function updateOrganization(id, { name, status, planId }) {
@@ -1905,6 +2087,476 @@ async function getPlatformOverview() {
   };
 }
 
+// --- In-App Billing (SI Validation, Slot Results, Rate Configs, KL Summary) ---
+
+function mapSiItem(r) {
+  if (!r) return null;
+  return {
+    ...r,
+    raw_rows: Array.isArray(r.raw_rows) ? r.raw_rows : JSON.parse(r.raw_rows || "[]"),
+    approved_rows:
+      r.approved_rows == null
+        ? null
+        : Array.isArray(r.approved_rows)
+          ? r.approved_rows
+          : JSON.parse(r.approved_rows),
+  };
+}
+
+async function getSessionSiItems(sessionId) {
+  const { rows } = await pool.query(
+    "SELECT * FROM session_si_items WHERE session_id = $1 ORDER BY si_no ASC",
+    [sessionId]
+  );
+  return rows.map(mapSiItem);
+}
+
+async function getSessionSiItem(sessionId, siNo) {
+  const { rows } = await pool.query(
+    "SELECT * FROM session_si_items WHERE session_id = $1 AND si_no = $2 LIMIT 1",
+    [sessionId, siNo]
+  );
+  return mapSiItem(rows[0]);
+}
+
+async function recomputeSessionSiCountsTx(conn, sessionId) {
+  const { rows } = await conn.query(
+    `SELECT
+       COUNT(*)::int AS total_si,
+       COUNT(*) FILTER (WHERE is_approved = TRUE)::int AS approved_si,
+       COUNT(*) FILTER (WHERE is_approved = TRUE AND was_edited = TRUE)::int AS edited_si
+     FROM session_si_items
+     WHERE session_id = $1`,
+    [sessionId]
+  );
+  const totalSi = rows[0]?.total_si || 0;
+  const approvedSi = rows[0]?.approved_si || 0;
+  const editedSi = rows[0]?.edited_si || 0;
+  const { rows: updated } = await conn.query(
+    `UPDATE sessions
+     SET total_si = $1,
+         approved_si = $2,
+         edited_si = $3,
+         validated_at = CASE
+           WHEN model_uploaded_at IS NOT NULL AND $2::int = $1::int
+             THEN COALESCE(validated_at, NOW())
+           ELSE NULL
+         END,
+         validated_excel_path = NULL
+     WHERE id = $4
+     RETURNING *`,
+    [totalSi, approvedSi, editedSi, sessionId]
+  );
+  return updated[0] || null;
+}
+
+/**
+ * Replaces SI items for a session when uploading a Model `*_BILL.xlsm`.
+ * - `mode: 'reset'` clears all previous approvals (or adopts `resumeLogMap` if present in workbook).
+ * - `mode: 'keep_approved'` preserves existing `is_approved = TRUE` rows by `si_no`.
+ */
+async function replaceSessionSiItems(
+  sessionId,
+  siBlocks = [],
+  { mode = "reset", modelExcelPath = null, resumeLogMap = null, editedLogSet = null } = {}
+) {
+  const conn = await pool.connect();
+  try {
+    await conn.query("BEGIN");
+    await conn.query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", [sessionId]);
+
+    const preservedMap = new Map();
+    if (mode === "keep_approved") {
+      const { rows: existing } = await conn.query(
+        "SELECT * FROM session_si_items WHERE session_id = $1 AND is_approved = TRUE",
+        [sessionId]
+      );
+      for (const r of existing) {
+        preservedMap.set(Number(r.si_no), mapSiItem(r));
+      }
+    }
+
+    await conn.query("DELETE FROM session_si_items WHERE session_id = $1", [sessionId]);
+
+    for (const b of siBlocks) {
+      const siNo = Number(b.si_no);
+      const cand = preservedMap.get(siNo);
+      const kept =
+        cand && String(cand.input_text ?? "") === String(b.input_text ?? "") ? cand : null;
+      const resumedRows = !kept && resumeLogMap?.has(siNo) ? resumeLogMap.get(siNo) : null;
+
+      let approvedRows = null;
+      let isApproved = false;
+      let wasEdited = false;
+      let approvedBy = null;
+      let approvedAt = null;
+
+      if (kept) {
+        approvedRows = kept.approved_rows ?? [];
+        isApproved = true;
+        wasEdited = Boolean(kept.was_edited);
+        approvedBy = kept.approved_by || null;
+        approvedAt = kept.approved_at || new Date();
+      } else if (resumedRows !== null) {
+        approvedRows = resumedRows;
+        isApproved = true;
+        wasEdited = Boolean(editedLogSet?.has(siNo));
+        approvedBy = "excel_resume";
+        approvedAt = new Date();
+      }
+
+      await conn.query(
+        `INSERT INTO session_si_items
+           (session_id, si_no, input_text, confidence, raw_rows, approved_rows,
+            is_approved, was_edited, has_na, approved_by, approved_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7, $8, $9, $10, $11, NOW())`,
+        [
+          sessionId,
+          siNo,
+          String(b.input_text ?? ""),
+          b.confidence != null ? String(b.confidence) : null,
+          JSON.stringify(b.raw_rows || []),
+          approvedRows !== null ? JSON.stringify(approvedRows) : null,
+          isApproved,
+          wasEdited,
+          Boolean(b.has_na),
+          approvedBy,
+          approvedAt,
+        ]
+      );
+    }
+
+    if (modelExcelPath !== null) {
+      await conn.query(
+        `UPDATE sessions SET model_excel_path = $1, model_uploaded_at = NOW() WHERE id = $2`,
+        [modelExcelPath, sessionId]
+      );
+    }
+    const updatedSession = await recomputeSessionSiCountsTx(conn, sessionId);
+    await conn.query("COMMIT");
+    return updatedSession;
+  } catch (err) {
+    await conn.query("ROLLBACK");
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+async function approveSessionSiItem(sessionId, siNo, { approvedRows = [], wasEdited = false, approvedBy = null } = {}) {
+  const conn = await pool.connect();
+  try {
+    await conn.query("BEGIN");
+    await conn.query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", [sessionId]);
+    const { rows } = await conn.query(
+      `UPDATE session_si_items
+       SET approved_rows = $1::jsonb,
+           is_approved = TRUE,
+           was_edited = (was_edited OR $2::boolean),
+           approved_by = $3,
+           approved_at = NOW(),
+           updated_at = NOW()
+       WHERE session_id = $4 AND si_no = $5
+       RETURNING *`,
+      [JSON.stringify(approvedRows), Boolean(wasEdited), approvedBy, sessionId, siNo]
+    );
+    if (!rows.length) {
+      await conn.query("ROLLBACK");
+      return null;
+    }
+    const session = await recomputeSessionSiCountsTx(conn, sessionId);
+    await conn.query("COMMIT");
+    return { item: mapSiItem(rows[0]), session };
+  } catch (err) {
+    await conn.query("ROLLBACK");
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+async function setSessionValidatedExcelPath(sessionId, filePath) {
+  await pool.query("UPDATE sessions SET validated_excel_path = $1 WHERE id = $2", [
+    filePath,
+    sessionId,
+  ]);
+}
+
+async function upsertSlotResult(orgId, resultDate, slot, result4d, updatedBy = null) {
+  const cleanSlot = String(slot || "").trim().toUpperCase();
+  const cleanRes = String(result4d ?? "").trim();
+  const conn = await pool.connect();
+  try {
+    await conn.query("BEGIN");
+    const { rows } = await conn.query(
+      `INSERT INTO slot_results (org_id, result_date, slot, result_4d, updated_by, updated_at)
+       VALUES ($1, $2::date, $3, $4, $5, NOW())
+       ON CONFLICT (org_id, result_date, slot)
+       DO UPDATE SET result_4d = EXCLUDED.result_4d,
+                     updated_by = EXCLUDED.updated_by,
+                     updated_at = NOW()
+       RETURNING id, org_id, result_date::text AS result_date, slot, result_4d, updated_by, updated_at`,
+      [orgId, resultDate, cleanSlot, cleanRes, updatedBy]
+    );
+    // Invalidate cached validated .xlsm files for matching org + date + slot so next download has fresh K4 result
+    await conn.query(
+      `UPDATE sessions s
+       SET validated_excel_path = NULL
+       FROM groups_table g
+       WHERE g.code = s.group_code
+         AND g.org_id = $1
+         AND s.session_date = $2::date
+         AND UPPER(s.slot) = $3`,
+      [orgId, resultDate, cleanSlot]
+    );
+    await conn.query("COMMIT");
+    return rows[0];
+  } catch (err) {
+    await conn.query("ROLLBACK");
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+async function deleteSlotResult(orgId, resultDate, slot) {
+  const cleanSlot = String(slot || "").trim().toUpperCase();
+  const conn = await pool.connect();
+  try {
+    await conn.query("BEGIN");
+    await conn.query(
+      "DELETE FROM slot_results WHERE org_id = $1 AND result_date = $2::date AND slot = $3",
+      [orgId, resultDate, cleanSlot]
+    );
+    await conn.query(
+      `UPDATE sessions s
+       SET validated_excel_path = NULL
+       FROM groups_table g
+       WHERE g.code = s.group_code
+         AND g.org_id = $1
+         AND s.session_date = $2::date
+         AND UPPER(s.slot) = $3`,
+      [orgId, resultDate, cleanSlot]
+    );
+    await conn.query("COMMIT");
+  } catch (err) {
+    await conn.query("ROLLBACK");
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+async function getSlotResult(orgId, resultDate, slot) {
+  const cleanSlot = String(slot || "").trim().toUpperCase();
+  const { rows } = await pool.query(
+    `SELECT id, org_id, result_date::text AS result_date, slot, result_4d, updated_by, updated_at
+     FROM slot_results
+     WHERE org_id = $1 AND result_date = $2::date AND slot = $3
+     LIMIT 1`,
+    [orgId, resultDate, cleanSlot]
+  );
+  return rows[0] || null;
+}
+
+async function getSlotResultsForDate(orgId, resultDate) {
+  const { rows } = await pool.query(
+    `SELECT id, org_id, result_date::text AS result_date, slot, result_4d, updated_by, updated_at
+     FROM slot_results
+     WHERE org_id = $1 AND result_date = $2::date
+     ORDER BY slot ASC`,
+    [orgId, resultDate]
+  );
+  return rows;
+}
+
+async function getEffectiveRateConfig(orgId, groupCode = null) {
+  if (groupCode) {
+    const { rows: gRows } = await pool.query(
+      "SELECT rates, prizes FROM rate_configs WHERE org_id = $1 AND group_code = $2 LIMIT 1",
+      [orgId, groupCode]
+    );
+    if (gRows[0]) {
+      return {
+        rates: typeof gRows[0].rates === "object" ? gRows[0].rates : JSON.parse(gRows[0].rates),
+        prizes: typeof gRows[0].prizes === "object" ? gRows[0].prizes : JSON.parse(gRows[0].prizes),
+        source: "group",
+      };
+    }
+  }
+  const { rows } = await pool.query(
+    "SELECT rates, prizes FROM rate_configs WHERE org_id = $1 AND group_code IS NULL LIMIT 1",
+    [orgId]
+  );
+  if (rows[0]) {
+    return {
+      rates: typeof rows[0].rates === "object" ? rows[0].rates : JSON.parse(rows[0].rates),
+      prizes: typeof rows[0].prizes === "object" ? rows[0].prizes : JSON.parse(rows[0].prizes),
+      source: "org",
+    };
+  }
+  return { rates: { ...DEFAULT_RATE_CONFIG.rates }, prizes: { ...DEFAULT_RATE_CONFIG.prizes }, source: "default" };
+}
+
+async function listRateConfigs(orgId) {
+  const { rows } = await pool.query(
+    `SELECT id, org_id, group_code, rates, prizes, updated_by, updated_at
+     FROM rate_configs WHERE org_id = $1 ORDER BY group_code NULLS FIRST, group_code ASC`,
+    [orgId]
+  );
+  return rows;
+}
+
+async function upsertRateConfig(orgId, groupCode, { rates, prizes }, updatedBy = null) {
+  const cleanGroup = groupCode ? String(groupCode).trim() : null;
+  const conn = await pool.connect();
+  try {
+    await conn.query("BEGIN");
+    let row;
+    if (cleanGroup === null) {
+      const { rows } = await conn.query(
+        `INSERT INTO rate_configs (org_id, group_code, rates, prizes, updated_by, updated_at)
+         VALUES ($1, NULL, $2::jsonb, $3::jsonb, $4, NOW())
+         ON CONFLICT (org_id) WHERE group_code IS NULL
+         DO UPDATE SET rates = EXCLUDED.rates, prizes = EXCLUDED.prizes,
+                       updated_by = EXCLUDED.updated_by, updated_at = NOW()
+         RETURNING *`,
+        [orgId, JSON.stringify(rates), JSON.stringify(prizes), updatedBy]
+      );
+      await conn.query(
+        `UPDATE sessions s SET validated_excel_path = NULL
+         FROM groups_table g WHERE g.code = s.group_code AND g.org_id = $1`,
+        [orgId]
+      );
+      row = rows[0];
+    } else {
+      const { rows } = await conn.query(
+        `INSERT INTO rate_configs (org_id, group_code, rates, prizes, updated_by, updated_at)
+         VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, NOW())
+         ON CONFLICT (org_id, group_code) WHERE group_code IS NOT NULL
+         DO UPDATE SET rates = EXCLUDED.rates, prizes = EXCLUDED.prizes,
+                       updated_by = EXCLUDED.updated_by, updated_at = NOW()
+         RETURNING *`,
+        [orgId, cleanGroup, JSON.stringify(rates), JSON.stringify(prizes), updatedBy]
+      );
+      await conn.query(
+        `UPDATE sessions s SET validated_excel_path = NULL
+         FROM groups_table g WHERE g.code = s.group_code AND g.org_id = $1 AND s.group_code = $2`,
+        [orgId, cleanGroup]
+      );
+      row = rows[0];
+    }
+    await conn.query("COMMIT");
+    return row;
+  } catch (err) {
+    await conn.query("ROLLBACK");
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+async function deleteGroupRateConfig(orgId, groupCode) {
+  const cleanGroup = String(groupCode || "").trim();
+  const conn = await pool.connect();
+  try {
+    await conn.query("BEGIN");
+    await conn.query(
+      "DELETE FROM rate_configs WHERE org_id = $1 AND group_code = $2",
+      [orgId, cleanGroup]
+    );
+    await conn.query(
+      `UPDATE sessions s SET validated_excel_path = NULL
+       FROM groups_table g WHERE g.code = s.group_code AND g.org_id = $1 AND s.group_code = $2`,
+      [orgId, cleanGroup]
+    );
+    await conn.query("COMMIT");
+  } catch (err) {
+    await conn.query("ROLLBACK");
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+async function getOrgSessionsInRange(orgId, { fromDate, toDate, groupCode = null, slot = null } = {}) {
+  const params = [orgId, fromDate, toDate];
+  let extra = "";
+  if (groupCode) {
+    params.push(groupCode);
+    extra += ` AND s.group_code = $${params.length}`;
+  }
+  if (slot) {
+    params.push(String(slot).trim().toUpperCase());
+    extra += ` AND UPPER(s.slot) = $${params.length}`;
+  }
+  const { rows } = await pool.query(
+    `SELECT s.*, s.session_date::text AS date_str, g.org_id AS org_id, sr.result_4d AS slot_result
+     FROM sessions s
+     INNER JOIN groups_table g ON g.code = s.group_code
+     LEFT JOIN slot_results sr
+       ON sr.org_id = g.org_id
+      AND sr.result_date = s.session_date
+      AND UPPER(sr.slot) = UPPER(s.slot)
+     WHERE g.org_id = $1
+       AND s.session_date >= $2::date
+       AND s.session_date <= $3::date${extra}
+     ORDER BY s.session_date DESC, s.slot ASC, s.group_code ASC`,
+    params
+  );
+  return rows;
+}
+
+async function getApprovedRowsBySessionIds(sessionIds = []) {
+  const ids = sessionIds.map(Number).filter(Number.isFinite);
+  const map = new Map();
+  if (!ids.length) return map;
+  const { rows } = await pool.query(
+    `SELECT session_id, si_no, approved_rows
+     FROM session_si_items
+     WHERE session_id = ANY($1::int[]) AND is_approved = TRUE
+     ORDER BY session_id ASC, si_no ASC`,
+    [ids]
+  );
+  for (const r of rows) {
+    const sid = Number(r.session_id);
+    if (!map.has(sid)) map.set(sid, []);
+    const arr = Array.isArray(r.approved_rows) ? r.approved_rows : JSON.parse(r.approved_rows || "[]");
+    for (const bet of arr) {
+      map.get(sid).push(bet);
+    }
+  }
+  return map;
+}
+
+async function getEditedSiItemsInRange(orgId, { fromDate, toDate, groupCode = null, slot = null } = {}) {
+  const params = [orgId, fromDate, toDate];
+  let extra = "";
+  if (groupCode) {
+    params.push(groupCode);
+    extra += ` AND s.group_code = $${params.length}`;
+  }
+  if (slot) {
+    params.push(String(slot).trim().toUpperCase());
+    extra += ` AND UPPER(s.slot) = $${params.length}`;
+  }
+  const { rows } = await pool.query(
+    `SELECT si.session_id, s.group_code, s.session_date::text AS session_date, s.slot,
+            si.si_no, si.input_text, si.raw_rows, si.approved_rows, si.approved_by, si.approved_at
+     FROM session_si_items si
+     INNER JOIN sessions s ON s.id = si.session_id
+     INNER JOIN groups_table g ON g.code = s.group_code
+     WHERE g.org_id = $1
+       AND s.session_date >= $2::date
+       AND s.session_date <= $3::date
+       AND si.is_approved = TRUE
+       AND si.was_edited = TRUE${extra}
+     ORDER BY s.session_date ASC, s.id ASC, si.si_no ASC`,
+    params
+  );
+  return rows.map(mapSiItem);
+}
+
 module.exports = {
   pool,
   init,
@@ -2017,5 +2669,21 @@ module.exports = {
   updatePlan,
   deletePlan,
   getPlatformOverview,
+  getSessionSiItems,
+  getSessionSiItem,
+  replaceSessionSiItems,
+  approveSessionSiItem,
+  setSessionValidatedExcelPath,
+  upsertSlotResult,
+  deleteSlotResult,
+  getSlotResult,
+  getSlotResultsForDate,
+  getEffectiveRateConfig,
+  listRateConfigs,
+  upsertRateConfig,
+  deleteGroupRateConfig,
+  getOrgSessionsInRange,
+  getApprovedRowsBySessionIds,
+  getEditedSiItemsInRange,
 };
 

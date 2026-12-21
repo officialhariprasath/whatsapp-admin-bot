@@ -39,6 +39,7 @@
         <a href="#" class="js-admin-only" data-tab="agents" onclick="switchTab('agents', this); closeSidebar();"><i class="fa-solid fa-user-shield"></i> Agents</a>
         <a href="#" class="js-admin-only" data-tab="managers" onclick="switchTab('managers', this); closeSidebar();"><i class="fa-solid fa-user-tie"></i> Managers</a>
         <a href="#" data-tab="sessions" onclick="switchTab('sessions', this); closeSidebar();"><i class="fa-solid fa-clock-rotate-left"></i> All Sessions</a>
+        <a href="#" class="js-admin-only" data-tab="klreport" onclick="switchTab('klreport', this); closeSidebar();"><i class="fa-solid fa-file-invoice-dollar"></i> KL Report</a>
         <a href="#" data-tab="settings" onclick="switchTab('settings', this); closeSidebar();"><i class="fa-solid fa-gear"></i> Settings</a>
       </nav>
       <div class="sidebar-footer">
@@ -94,15 +95,17 @@
             </div>
           </div>
           <p class="group-slots-sub">
-            One card per time slot for the selected day. Admins can attach a final bill image per session; agents can view and download.
+            One card per time slot for the selected day. Upload Kaggle Model Excel, validate SIs in-app, and view or download Final Bills.
           </p>
         </div>
+        <div id="groupSlotsResultsBar"></div>
         <div id="groupSlotCards" class="slot-card-grid"></div>
       </div>
 
       <div id="mainTabsBundle">
       <!-- Dashboard Tab -->
       <section id="tab-dashboard" class="tab active">
+        <div id="dashboardSlotResultsBar"></div>
         <div class="stats-grid">
           <div class="stat-card">
             <div class="stat-icon bg-blue"><i class="fa-solid fa-users"></i></div>
@@ -282,6 +285,7 @@
 
       <!-- All Sessions Tab -->
       <section id="tab-sessions" class="tab">
+        <div id="sessionsSlotResultsBar"></div>
         <div class="card">
           <div class="card-header">
             <h3><i class="fa-solid fa-clock-rotate-left"></i> Session History</h3>
@@ -310,6 +314,148 @@
                 <tr><td colspan="8" class="empty">Loading...</td></tr>
               </tbody>
             </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Admin-Only Overall KL Report Tab -->
+      <section id="tab-klreport" class="tab js-admin-only">
+        <div class="card">
+          <div class="card-header">
+            <h3><i class="fa-solid fa-file-invoice-dollar"></i> Overall KL Report</h3>
+            <div class="toolbar-inline" style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="button" class="btn btn-outline btn-sm" onclick="exportKlReport('edited-jsonl')">
+                <i class="fa-solid fa-code"></i> Edited Rows (.jsonl)
+              </button>
+              <button type="button" class="btn btn-primary btn-sm" onclick="exportKlReport('xlsx')">
+                <i class="fa-solid fa-file-excel"></i> Export KL Summary (.xlsx)
+              </button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="kl-report-toolbar">
+              <div class="form-group">
+                <label for="klRepFrom">From Date</label>
+                <input type="date" id="klRepFrom" onchange="loadKlReportPage()">
+              </div>
+              <div class="form-group">
+                <label for="klRepTo">To Date</label>
+                <input type="date" id="klRepTo" onchange="loadKlReportPage()">
+              </div>
+              <div class="form-group">
+                <label for="klRepGroup">Group</label>
+                <select id="klRepGroup" class="input" onchange="loadKlReportPage()">
+                  <option value="">All Groups</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="klRepSlot">Slot</label>
+                <select id="klRepSlot" class="input" onchange="loadKlReportPage()">
+                  <option value="">All Slots</option>
+                  <option value="1PM">1PM</option>
+                  <option value="3PM">3PM</option>
+                  <option value="6PM">6PM</option>
+                  <option value="8PM">8PM</option>
+                </select>
+              </div>
+              <button type="button" class="btn btn-secondary btn-sm" onclick="loadKlReportPage()">
+                <i class="fa-solid fa-filter"></i> Apply
+              </button>
+            </div>
+
+            <div class="stats-grid" style="margin-bottom:18px">
+              <div class="stat-card">
+                <div class="stat-icon bg-green"><i class="fa-solid fa-check-double"></i></div>
+                <div class="stat-info"><h3 id="klStatSessions">0 / 0</h3><p>Sessions Validated</p></div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-icon bg-blue"><i class="fa-solid fa-ticket"></i></div>
+                <div class="stat-info"><h3 id="klStatQty">0</h3><p>Total Tickets (Qty)</p></div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-icon bg-purple"><i class="fa-solid fa-indian-rupee-sign"></i></div>
+                <div class="stat-info"><h3 id="klStatTRate">0</h3><p>Total Sales (T.Rate)</p></div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-icon bg-orange"><i class="fa-solid fa-trophy"></i></div>
+                <div class="stat-info"><h3 id="klStatPrize">0</h3><p>Total Prize</p></div>
+              </div>
+              <div class="stat-card">
+                <div class="stat-icon bg-green"><i class="fa-solid fa-scale-balanced"></i></div>
+                <div class="stat-info"><h3 id="klStatBalance">0</h3><p>Net Balance</p></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-header"><h3><i class="fa-solid fa-layer-group"></i> Breakdown by Group &amp; Session</h3></div>
+          <div class="table-responsive">
+            <table class="data-table">
+              <thead>
+                <tr>
+                  <th>Date</th>
+                  <th>Slot</th>
+                  <th>Group</th>
+                  <th>Result</th>
+                  <th>Validation</th>
+                  <th class="kl-col-num">Qty</th>
+                  <th class="kl-col-num">T.Rate</th>
+                  <th class="kl-col-num">Prize</th>
+                  <th class="kl-col-num">Balance</th>
+                  <th>Action</th>
+                </tr>
+              </thead>
+              <tbody id="klRepBySessionTable">
+                <tr><td colspan="10" class="empty">Select dates to load KL Report.</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="analytics-grid" style="margin-top:16px">
+          <div class="card">
+            <div class="card-header"><h3><i class="fa-solid fa-clock"></i> Breakdown by Time Slot</h3></div>
+            <div class="table-responsive">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Date</th>
+                    <th>Slot</th>
+                    <th>Result</th>
+                    <th>Sessions</th>
+                    <th class="kl-col-num">Qty</th>
+                    <th class="kl-col-num">T.Rate</th>
+                    <th class="kl-col-num">Prize</th>
+                    <th class="kl-col-num">Balance</th>
+                  </tr>
+                </thead>
+                <tbody id="klRepBySlotTable">
+                  <tr><td colspan="8" class="empty">No data</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><h3><i class="fa-solid fa-table-list"></i> Combined 16-Ticket Totals</h3></div>
+            <div class="table-responsive">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Ticket</th>
+                    <th class="kl-col-num">Rate</th>
+                    <th class="kl-col-num">Qty</th>
+                    <th class="kl-col-num">T.Rate</th>
+                    <th class="kl-col-num">Prize</th>
+                    <th class="kl-col-num">Balance</th>
+                  </tr>
+                </thead>
+                <tbody id="klRepByTicketTable">
+                  <tr><td colspan="6" class="empty">No data</td></tr>
+                </tbody>
+              </table>
+            </div>
           </div>
         </div>
       </section>
@@ -403,6 +549,7 @@
         <nav class="settings-subnav" aria-label="Settings sections">
           <button type="button" class="settings-subnav-btn active" data-settings-panel="account" onclick="switchSettingsPanel('account', this)">Account</button>
           <button type="button" class="settings-subnav-btn js-admin-only" data-settings-panel="roles" onclick="switchSettingsPanel('roles', this)">Roles &amp; permissions</button>
+          <button type="button" class="settings-subnav-btn js-admin-only" data-settings-panel="rates" onclick="switchSettingsPanel('rates', this)">Rates &amp; prizes</button>
           <button type="button" class="settings-subnav-btn js-admin-only" data-settings-panel="plan" onclick="switchSettingsPanel('plan', this)">Plan &amp; usage</button>
           <button type="button" class="settings-subnav-btn" data-settings-panel="app" onclick="switchSettingsPanel('app', this)">App</button>
           <button type="button" class="settings-subnav-btn js-admin-only" data-settings-panel="danger" onclick="switchSettingsPanel('danger', this)">Danger zone</button>
@@ -499,6 +646,23 @@
                 Managers can edit assigned groups (times and agents)
               </label>
               <p class="agents-settings-help">Create/delete groups and manager assignment stay admin-only.</p>
+            </div>
+          </div>
+        </div>
+
+        <div class="settings-panel" id="settings-panel-rates">
+          <div class="card js-admin-only">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-sliders"></i> Organization Ticket Rates</h3>
+              <button type="button" class="btn btn-primary btn-sm" onclick="saveRatesSettings()">
+                <i class="fa-solid fa-floppy-disk"></i> Save Rates
+              </button>
+            </div>
+            <div class="card-body">
+              <p class="agents-settings-help">Default rates used by <code>Calculate_KL_Report</code> across all groups in your organization.</p>
+              <div id="ratesSettingsGrid" class="form-row" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:12px">
+                <p class="empty">Loading…</p>
+              </div>
             </div>
           </div>
         </div>
@@ -706,6 +870,8 @@
   <script src="/live-updates.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script src="/slot-progress.js"></script>
+  <script src="/final-bill.js"></script>
+  <script src="/validation-modal.js"></script>
   <script src="/app.js"></script>
   <script src="/pwa-register.js"></script>
 </body>

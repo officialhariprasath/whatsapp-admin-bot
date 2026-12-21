@@ -26,6 +26,7 @@ const PAGE_META = {
   agents: { title: "Agents", greeting: "Open an agent for assignments and stats" },
   managers: { title: "Managers", greeting: "Open a manager for assignments and stats" },
   sessions: { title: "Session History", greeting: "History and master reports" },
+  klreport: { title: "Overall KL Report", greeting: "Cross-group & slot-wise P&L summary" },
   settings: { title: "Settings", greeting: "Account and app preferences" },
 };
 
@@ -74,7 +75,18 @@ function escapeHtml(s) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function getTodayIndiaIso() {
+  if (typeof todayIndiaIso === "function") return todayIndiaIso();
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
 }
 
 function getAuthHeaders() {
@@ -176,6 +188,7 @@ function switchTab(tabName, el) {
   if (tabName === "groups" && userRole === "admin") loadGroupsPage();
   if (tabName === "agents" && userRole === "admin") loadAgentsPage();
   if (tabName === "managers" && userRole === "admin") loadManagersPage();
+  if (tabName === "klreport" && userRole === "admin") loadKlReportPage();
   if (tabName === "settings") loadPermissionsSettings();
   if (tabName === "dashboard") loadDashboard();
   setPageChrome(tabName);
@@ -189,6 +202,7 @@ function switchSettingsPanel(panel, btn) {
   if (el) el.classList.add("active");
   if (btn) btn.classList.add("active");
   if (panel === "roles") loadPermissionsSettings();
+  if (panel === "rates" && userRole === "admin") loadRatesSettings();
   if (panel === "plan") loadPlanUsage();
 }
 
@@ -365,6 +379,7 @@ async function refreshVisibleView() {
   if (isTabActive("groups") && userRole === "admin") jobs.push(loadGroupsPage());
   if (isTabActive("mygroups") && userRole === "agent") jobs.push(loadMyGroups());
   if (isTabActive("sessions")) jobs.push(loadAllSessions());
+  if (isTabActive("klreport") && userRole === "admin") jobs.push(loadKlReportPage());
   await Promise.all(jobs);
 }
 
@@ -377,7 +392,20 @@ document.addEventListener("DOMContentLoaded", async () => {
   setupInstallPrompt();
   setupPwaUpdateUX();
   window.addEventListener("popstate", onPopState);
-  document.getElementById("sessionDate").value = new Date().toISOString().split("T")[0];
+  const todayIso = getTodayIndiaIso();
+  document.getElementById("sessionDate").value = todayIso;
+  const klFrom = document.getElementById("klRepFrom");
+  const klTo = document.getElementById("klRepTo");
+  if (klFrom) klFrom.value = todayIso;
+  if (klTo) klTo.value = todayIso;
+  if (typeof bindBillingActionDelegation === "function") {
+    bindBillingActionDelegation({
+      showToast,
+      onRefresh: refreshVisibleView,
+      onLegacyBillView: openBillPreview,
+      onLegacyBillDownload: downloadSessionBill,
+    });
+  }
   if (userRole === "admin") {
     await loadAgents();
     await loadManagers();
@@ -483,7 +511,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   const myGroupsTbody = document.getElementById("myGroupsTable");
   if (myGroupsTbody) myGroupsTbody.addEventListener("click", openGroupFromClick);
-  ["dashboardTable", "slotProgress", "groupsTable"].forEach((id) => {
+  ["dashboardTable", "slotProgress", "groupsTable", "groupsCards"].forEach((id) => {
     const el = document.getElementById(id);
     if (!el) return;
     el.addEventListener("click", handleGroupActionClick);
@@ -595,8 +623,24 @@ function applyPwaUpdate() {
   }
 }
 
+async function loadSlotResultsStripForAdmin(targetId, dateStr) {
+  const el = document.getElementById(targetId);
+  if (!el || typeof renderSlotResultsBarHtml !== "function") return;
+  const d = dateStr || getTodayIndiaIso();
+  try {
+    const res = await fetch(`/api/slot-results?date=${encodeURIComponent(d)}`, { headers: getAuthHeaders() });
+    if (!res.ok) return;
+    const data = await res.json();
+    el.innerHTML = renderSlotResultsBarHtml(d, ["1PM", "3PM", "6PM", "8PM"], data.results || [], {
+      canEdit: userRole === "admin" || userRole === "manager",
+    });
+  } catch {}
+}
+
 async function loadDashboard() {
   try {
+    const todayStr = getTodayIndiaIso();
+    loadSlotResultsStripForAdmin("dashboardSlotResultsBar", todayStr);
     const [statsRes, sessionsRes, analyticsRes] = await Promise.all([
       fetch("/api/dashboard/stats", { headers: getAuthHeaders() }),
       fetch("/api/dashboard/sessions", { headers: getAuthHeaders() }),
@@ -785,7 +829,7 @@ function sessionRowActions(sessionLike, groupCode) {
         : "";
   const gc = escapeHtml(groupCode);
   const reportBtn = canDownloadExcel()
-    ? `<button type="button" class="btn btn-secondary btn-sm" onclick="event.stopPropagation();downloadGroupReport('${gc}')"><i class="fa-solid fa-chart-bar"></i></button>`
+    ? `<button type="button" class="btn btn-secondary btn-sm" data-group-action="report" data-code="${gc}"><i class="fa-solid fa-chart-bar"></i></button>`
     : "";
   return `${downloadBtn}${reportBtn}`;
 }
@@ -949,7 +993,7 @@ function showGroupSlotsUI(code, opts = {}) {
   });
   const dateEl = document.getElementById("groupSlotPageDate");
   if (dateEl && !opts.preserveDate) {
-    dateEl.value = new Date().toISOString().split("T")[0];
+    dateEl.value = getTodayIndiaIso();
   }
   closeSidebar();
   reloadGroupSlotsPage();
@@ -983,7 +1027,7 @@ function closeGroupSlotsPage() {
 async function reloadGroupSlotsPage() {
   if (!groupSlotDetailCode) return;
   const dateEl = document.getElementById("groupSlotPageDate");
-  const date = dateEl?.value || new Date().toISOString().split("T")[0];
+  const date = dateEl?.value || getTodayIndiaIso();
   const cards = document.getElementById("groupSlotCards");
   if (cards) {
     cards.innerHTML =
@@ -1003,6 +1047,7 @@ async function reloadGroupSlotsPage() {
     const data = await res.json();
     const titleEl = document.getElementById("groupSlotPageTitle");
     if (titleEl) titleEl.textContent = `${data.code} · time slots · ${data.date}`;
+    loadSlotResultsStripForAdmin("groupSlotsResultsBar", data.date);
     renderGroupSlotCards(data);
   } catch (e) {
     console.error(e);
@@ -1036,20 +1081,27 @@ function renderGroupSlotCards(data) {
       const statusLabel = escapeHtml(String(session.status).replace(/_/g, " "));
       const excelBtn =
         canDownloadExcel() && session.status === "excel_ready" && session.has_excel
-          ? `<button type="button" class="btn btn-success btn-sm" onclick="downloadExcel(${session.id})"><i class="fa-solid fa-download"></i> Excel</button>`
+          ? `<button type="button" class="btn btn-success btn-sm" onclick="downloadExcel(${session.id})"><i class="fa-solid fa-download"></i> Bot Excel</button>`
           : session.status === "excel_ready"
             ? `<span class="badge badge-excel_ready">Excel ready</span>`
             : "";
       const endedRow = session.ended_at
         ? `<span><strong>Ended:</strong> ${escapeHtml(formatSessionDateTime(session.ended_at))}</span>`
         : "";
+      const inAppBilling =
+        typeof renderSessionBillingActionsHtml === "function"
+          ? renderSessionBillingActionsHtml(
+              { ...session, slot },
+              { role: userRole || "admin", dateStr: data.date }
+            )
+          : "";
 
       let billBlock = "";
       if (session.has_bill) {
         const vUrl = billViewUrl(session.id);
         billBlock = `
         <div class="slot-bill-block">
-          <p class="slot-bill-label"><strong>Final bill</strong></p>
+          <p class="slot-bill-label"><strong>Manual bill image</strong></p>
           <div class="slot-bill-thumb-wrap">
             <img src="${vUrl}" alt="" class="slot-bill-thumb" loading="lazy" onclick="openBillPreview(${session.id})" />
           </div>
@@ -1065,13 +1117,12 @@ function renderGroupSlotCards(data) {
         </div>`;
       } else if (allowBillUpload) {
         billBlock = `
-        <div class="slot-bill-block">
-          <p class="slot-bill-label"><strong>Final bill</strong></p>
-          <p class="slot-bill-hint">JPEG, PNG, GIF, or WebP · max 8 MB.</p>
-          <button type="button" class="btn btn-primary btn-sm" onclick="triggerBillUpload(${session.id})"><i class="fa-solid fa-upload"></i> Upload bill</button>
-        </div>`;
-      } else {
-        billBlock = `<div class="slot-bill-block"><p class="slot-bill-hint muted">No final bill uploaded yet for this session.</p></div>`;
+        <details class="slot-bill-block" style="margin-top:8px">
+          <summary class="muted small" style="cursor:pointer">Manual bill image fallback</summary>
+          <div style="margin-top:8px">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="triggerBillUpload(${session.id})"><i class="fa-solid fa-upload"></i> Upload image</button>
+          </div>
+        </details>`;
       }
 
       return `<article class="slot-card">
@@ -1079,10 +1130,11 @@ function renderGroupSlotCards(data) {
         <div class="slot-card-meta">
           <span><strong>Messages:</strong> ${session.message_count ?? 0}</span>
           <span><strong>Owner:</strong> ${escapeHtml(session.owner_phone || "—")}</span>
+          ${session.slot_result ? `<span><strong>Result:</strong> <code>${escapeHtml(session.slot_result)}</code></span>` : ""}
           <span><strong>Started:</strong> ${escapeHtml(formatSessionDateTime(session.created_at))}</span>
           ${endedRow}
         </div>
-        <div class="slot-card-actions">${excelBtn}</div>
+        <div class="slot-card-actions" style="flex-wrap:wrap;gap:6px">${excelBtn}${inAppBilling}</div>
         ${billBlock}
       </article>`;
     })
@@ -1153,7 +1205,7 @@ async function loadManagersPage() {
   if (userRole !== "admin") return;
   const dateInput = document.getElementById("managerDetailDate");
   if (dateInput && !dateInput.value) {
-    dateInput.value = new Date().toISOString().split("T")[0];
+    dateInput.value = getTodayIndiaIso();
   }
   await loadManagers();
   if (selectedManagerId) await selectManager(selectedManagerId);
@@ -1246,7 +1298,7 @@ async function selectManager(id) {
   if (!card) return;
   card.hidden = false;
   if (dateInput && !dateInput.value) {
-    dateInput.value = new Date().toISOString().split("T")[0];
+    dateInput.value = getTodayIndiaIso();
   }
   await reloadSelectedManagerDetail();
   card.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1369,7 +1421,7 @@ async function loadAgentsPage() {
   if (userRole !== "admin") return;
   const dateInput = document.getElementById("agentDetailDate");
   if (dateInput && !dateInput.value) {
-    dateInput.value = new Date().toISOString().split("T")[0];
+    dateInput.value = getTodayIndiaIso();
   }
   await loadAgents();
   if (selectedAgentId) {
@@ -1474,7 +1526,7 @@ async function selectAgent(id) {
   if (!card) return;
   card.hidden = false;
   if (dateInput && !dateInput.value) {
-    dateInput.value = new Date().toISOString().split("T")[0];
+    dateInput.value = getTodayIndiaIso();
   }
   await reloadSelectedAgentDetail();
   card.scrollIntoView({ behavior: "smooth", block: "start" });
@@ -1609,7 +1661,7 @@ function renderGroupsCards() {
       return `<article class="entity-card entity-card--group" data-open-group="${gc}" role="button" tabindex="0">
         <div class="entity-card-top">
           <h3>${gc}</h3>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="event.stopPropagation();openGroupSlotDetail('${gc}')" title="Open slots">
+          <button type="button" class="btn btn-secondary btn-sm" data-open-group="${gc}" title="Open slots">
             <i class="fa-solid fa-clock"></i>
           </button>
         </div>
@@ -1618,9 +1670,9 @@ function renderGroupsCards() {
         ${managersLine}
         ${renderSessionAccordion({ ...sess, group_code: g.code })}
         <div class="entity-card-actions">
-          <button type="button" class="btn btn-primary btn-sm" onclick="event.stopPropagation();openEditModal('${g.code}', '${(g.times || []).join(",")}', '${(g.agent_ids || []).join(",")}', '${(g.manager_ids || []).join(",")}')"><i class="fa-solid fa-pen"></i> Edit</button>
-          <button type="button" class="btn btn-success btn-sm" onclick="event.stopPropagation();downloadGroupReport('${g.code}')"><i class="fa-solid fa-chart-bar"></i></button>
-          <button type="button" class="btn btn-danger btn-sm" onclick="event.stopPropagation();deleteGroup('${g.code}')"><i class="fa-solid fa-trash"></i></button>
+          <button type="button" class="btn btn-primary btn-sm" data-group-action="edit" data-code="${gc}"><i class="fa-solid fa-pen"></i> Edit</button>
+          <button type="button" class="btn btn-success btn-sm" data-group-action="report" data-code="${gc}"><i class="fa-solid fa-chart-bar"></i></button>
+          <button type="button" class="btn btn-danger btn-sm" data-group-action="delete" data-code="${gc}"><i class="fa-solid fa-trash"></i></button>
         </div>
       </article>`;
     })
@@ -1721,7 +1773,7 @@ async function addGroup() {
 
 async function deleteGroup(code) {
   if (!confirm(`Delete group "${code}"?`)) return;
-  const res = await fetch(`/api/groups/${code}`, { method: "DELETE", headers: getAuthHeaders() });
+  const res = await fetch(`/api/groups/${encodeURIComponent(code)}`, { method: "DELETE", headers: getAuthHeaders() });
   const data = await res.json();
   if (!res.ok) return showToast(data.error || "Failed to delete", "error");
   showToast("Group deleted");
@@ -1756,7 +1808,7 @@ async function saveEditGroup() {
   const managerIds = getSelectedManagerIds("#editGroupManagerCheckboxes");
   if (!newCode || !times.length) return showToast("Enter group code and select time slots.", "error");
 
-  const res = await fetch(`/api/groups/${oldCode}`, {
+  const res = await fetch(`/api/groups/${encodeURIComponent(oldCode)}`, {
     method: "PUT",
     headers: getAuthHeaders(),
     body: JSON.stringify({ newCode, times, agentIds, managerIds }),
@@ -1771,6 +1823,7 @@ async function saveEditGroup() {
 
 async function loadAllSessions() {
   const date = document.getElementById("sessionDate").value;
+  loadSlotResultsStripForAdmin("sessionsSlotResultsBar", date);
   const res = await fetch("/api/sessions/raw?date=" + (date || ""), { headers: getAuthHeaders() });
   if (res.status === 401) return logout();
   const sessions = await res.json();
@@ -1785,19 +1838,23 @@ async function loadAllSessions() {
       const statusLabel = s.status.replace("_", " ");
       const downloadBtn =
         canDownloadExcel() && s.status === "excel_ready" && s.excel_path
-          ? `<button class="btn btn-success btn-sm" onclick="downloadExcel(${s.id})"><i class="fa-solid fa-download"></i></button>`
+          ? `<button class="btn btn-success btn-sm" onclick="downloadExcel(${s.id})" title="Download Bot Excel"><i class="fa-solid fa-download"></i> Bot Excel</button>`
           : s.status === "excel_ready"
             ? `<span class="badge badge-excel_ready">Ready</span>`
-            : "-";
+            : "";
+      const billingBtns =
+        typeof renderSessionBillingActionsHtml === "function"
+          ? renderSessionBillingActionsHtml(s, { role: userRole || "admin", dateStr: date })
+          : "";
       return `<tr>
         <td>#${s.id}</td>
-        <td><strong>${s.group_code}</strong></td>
-        <td>${s.slot}</td>
-        <td><span class="${statusClass}">${statusLabel}</span></td>
+        <td><strong>${escapeHtml(s.group_code)}</strong></td>
+        <td>${escapeHtml(s.slot)}</td>
+        <td><span class="${statusClass}">${escapeHtml(statusLabel)}</span></td>
         <td>${s.message_count}</td>
-        <td>${s.owner_phone || "-"}</td>
-        <td>${new Date(s.session_date).toLocaleDateString()}</td>
-        <td>${downloadBtn}</td>
+        <td>${escapeHtml(s.owner_phone || "-")}</td>
+        <td>${escapeHtml(String(s.session_date || "").slice(0, 10))}</td>
+        <td><div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">${downloadBtn}${billingBtns || (!downloadBtn ? "-" : "")}</div></td>
       </tr>`;
     })
     .join("");
@@ -1810,7 +1867,7 @@ function downloadExcel(sessionId) {
 
 function downloadGroupReport(code) {
   const token = localStorage.getItem("authToken") || "";
-  window.open(`/api/report/group/${code}?token=${encodeURIComponent(token)}`, "_blank");
+  window.open(`/api/report/group/${encodeURIComponent(code)}?token=${encodeURIComponent(token)}`, "_blank");
 }
 
 function downloadMasterReport() {
@@ -1915,4 +1972,189 @@ async function doReset() {
 document.getElementById("editModal").addEventListener("click", (e) => {
   if (e.target.id === "editModal") closeModal();
 });
+
+// --- Admin-Only Overall KL Report & Rate Settings ---
+
+function fmtKl(val) {
+  return typeof formatBillNumber === "function" ? formatBillNumber(val) : String(val ?? 0);
+}
+
+function populateKlGroupDropdown() {
+  const sel = document.getElementById("klRepGroup");
+  if (!sel) return;
+  const current = sel.value;
+  const codes = (allGroupsData || []).map((g) => g.code).sort();
+  sel.innerHTML =
+    `<option value="">All Groups</option>` +
+    codes.map((c) => `<option value="${escapeHtml(c)}" ${c === current ? "selected" : ""}>${escapeHtml(c)}</option>`).join("");
+}
+
+function buildKlSummaryQuery(format = "json") {
+  const todayIso = getTodayIndiaIso();
+  const from = document.getElementById("klRepFrom")?.value || todayIso;
+  const to = document.getElementById("klRepTo")?.value || from;
+  const group = document.getElementById("klRepGroup")?.value || "";
+  const slot = document.getElementById("klRepSlot")?.value || "";
+  const params = new URLSearchParams({ from, to, format });
+  if (group) params.set("group", group);
+  if (slot) params.set("slot", slot);
+  return params.toString();
+}
+
+async function loadKlReportPage() {
+  if (userRole !== "admin") return;
+  populateKlGroupDropdown();
+  const res = await fetch(`/api/reports/kl-summary?${buildKlSummaryQuery("json")}`, {
+    headers: getAuthHeaders(),
+  });
+  if (res.status === 401) return logout();
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    return showToast(err.error || "Could not load KL Report", "error");
+  }
+  const data = await res.json();
+  const ov = data.overall || { totalSessions: 0, validatedSessions: 0, qty: 0, tRate: 0, prize: 0, balance: 0, byTicket: [] };
+
+  const sessStatEl = document.getElementById("klStatSessions");
+  if (sessStatEl) sessStatEl.textContent = `${ov.validatedSessions ?? 0} / ${ov.totalSessions ?? 0}`;
+  document.getElementById("klStatQty").textContent = fmtKl(ov.qty);
+  document.getElementById("klStatTRate").textContent = fmtKl(ov.tRate);
+  document.getElementById("klStatPrize").textContent = fmtKl(ov.prize);
+  const balEl = document.getElementById("klStatBalance");
+  balEl.textContent = fmtKl(ov.balance);
+  balEl.className = ov.balance > 0 ? "kl-pos" : ov.balance < 0 ? "kl-neg" : "";
+
+  const sessTbody = document.getElementById("klRepBySessionTable");
+  if (!data.bySession?.length) {
+    sessTbody.innerHTML = `<tr><td colspan="10" class="empty">No uploaded Model Excel sessions in this filter range.</td></tr>`;
+  } else {
+    sessTbody.innerHTML = data.bySession
+      .map((s) => {
+        const bCls = s.balance > 0 ? "kl-pos" : s.balance < 0 ? "kl-neg" : "";
+        const valBadge =
+          s.status === "validated"
+            ? `<span class="badge badge-success">Validated (${s.approvedSi}/${s.totalSi})</span>`
+            : `<span class="badge badge-warn">In Progress (${s.approvedSi}/${s.totalSi})</span>`;
+        return `<tr>
+          <td>${escapeHtml(s.date)}</td>
+          <td>${escapeHtml(s.slot)}</td>
+          <td><strong>${escapeHtml(s.groupCode)}</strong></td>
+          <td>${s.result4d ? `<code>${escapeHtml(s.result4d)}</code>` : `<span class="muted">Pending</span>`}</td>
+          <td>${valBadge}</td>
+          <td class="kl-col-num">${fmtKl(s.qty)}</td>
+          <td class="kl-col-num">${fmtKl(s.tRate)}</td>
+          <td class="kl-col-num">${fmtKl(s.prize)}</td>
+          <td class="kl-col-num ${bCls}">${fmtKl(s.balance)}</td>
+          <td>
+            <button type="button" class="btn btn-outline btn-sm" data-bill-action="${s.status === "validated" ? "final-bill" : "validate"}" data-session-id="${s.sessionId}">
+              ${s.status === "validated" ? '<i class="fa-solid fa-receipt"></i> Bill' : '<i class="fa-solid fa-list-check"></i> Validate'}
+            </button>
+          </td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  const slotTbody = document.getElementById("klRepBySlotTable");
+  if (!data.bySlot?.length) {
+    slotTbody.innerHTML = `<tr><td colspan="8" class="empty">No slot totals in range.</td></tr>`;
+  } else {
+    slotTbody.innerHTML = data.bySlot
+      .map((sl) => {
+        const bCls = sl.balance > 0 ? "kl-pos" : sl.balance < 0 ? "kl-neg" : "";
+        return `<tr>
+          <td>${escapeHtml(sl.date)}</td>
+          <td><strong>${escapeHtml(sl.slot)}</strong></td>
+          <td>${sl.result4d ? `<code>${escapeHtml(sl.result4d)}</code>` : "-"}</td>
+          <td>${sl.sessionCount}</td>
+          <td class="kl-col-num">${fmtKl(sl.qty)}</td>
+          <td class="kl-col-num">${fmtKl(sl.tRate)}</td>
+          <td class="kl-col-num">${fmtKl(sl.prize)}</td>
+          <td class="kl-col-num ${bCls}">${fmtKl(sl.balance)}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+
+  const tktTbody = document.getElementById("klRepByTicketTable");
+  if (!ov.byTicket?.length) {
+    tktTbody.innerHTML = `<tr><td colspan="6" class="empty">No ticket rows.</td></tr>`;
+  } else {
+    tktTbody.innerHTML = ov.byTicket
+      .map((t) => {
+        const bCls = t.balance > 0 ? "kl-pos" : t.balance < 0 ? "kl-neg" : "";
+        const zCls = t.qty === 0 && t.prize === 0 ? "kl-row-zero" : "";
+        return `<tr class="${zCls}">
+          <td><strong>${escapeHtml(t.ticket)}</strong></td>
+          <td class="kl-col-num">${typeof t.rate === "string" ? escapeHtml(t.rate) : fmtKl(t.rate)}</td>
+          <td class="kl-col-num">${fmtKl(t.qty)}</td>
+          <td class="kl-col-num">${fmtKl(t.tRate)}</td>
+          <td class="kl-col-num">${fmtKl(t.prize)}</td>
+          <td class="kl-col-num ${bCls}">${fmtKl(t.balance)}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+}
+
+async function exportKlReport(format) {
+  try {
+    const res = await fetch(`/api/reports/kl-summary?${buildKlSummaryQuery(format)}`, {
+      headers: { "x-auth-token": localStorage.getItem("authToken") || "" },
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      return showToast(err.error || "Export failed", "error");
+    }
+    const disp = res.headers.get("content-disposition") || "";
+    const m = disp.match(/filename="?([^";]+)"?/i);
+    const fname = m ? m[1] : format === "edited-jsonl" ? "Edited_Output.jsonl" : "KL_Summary.xlsx";
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fname;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 3000);
+  } catch (err) {
+    showToast(err.message || "Export failed", "error");
+  }
+}
+
+async function loadRatesSettings() {
+  const grid = document.getElementById("ratesSettingsGrid");
+  if (!grid || userRole !== "admin") return;
+  const res = await fetch("/api/settings/rates", { headers: getAuthHeaders() });
+  if (!res.ok) return;
+  const data = await res.json();
+  const rates = data.defaultConfig?.rates || {};
+  const keys = data.ticketKeys || Object.keys(rates);
+  grid.innerHTML = keys
+    .map(
+      (k) => `
+      <div class="form-group">
+        <label>${escapeHtml(k)}</label>
+        <input type="number" step="any" min="0" class="input input-sm js-rate-inp" data-ticket="${escapeHtml(k)}" value="${escapeHtml(rates[k] ?? 0)}">
+      </div>`
+    )
+    .join("");
+}
+
+async function saveRatesSettings() {
+  const inputs = document.querySelectorAll("#ratesSettingsGrid .js-rate-inp");
+  const rates = {};
+  inputs.forEach((inp) => {
+    rates[inp.dataset.ticket] = Number(inp.value);
+  });
+  const res = await fetch("/api/settings/rates", {
+    method: "PUT",
+    headers: getAuthHeaders(),
+    body: JSON.stringify({ rates }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) return showToast(data.error || "Failed to save rates", "error");
+  showToast("Organization ticket rates saved!");
+}
 

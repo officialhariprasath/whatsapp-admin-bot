@@ -17,7 +17,18 @@ function escapeHtml(s) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function getTodayIndiaIso() {
+  if (typeof todayIndiaIso === "function") return todayIndiaIso();
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
 }
 
 function showToast(message, type = "success") {
@@ -213,7 +224,19 @@ function renderCharts(analytics) {
   }
 }
 
+async function loadSlotResultsStrip(targetId, dateStr) {
+  const el = document.getElementById(targetId);
+  if (!el || typeof renderSlotResultsBarHtml !== "function") return;
+  const d = dateStr || getTodayIndiaIso();
+  const res = await api(`/api/slot-results?date=${encodeURIComponent(d)}`);
+  if (!res || !res.ok) return;
+  const data = await res.json();
+  el.innerHTML = renderSlotResultsBarHtml(d, ["1PM", "3PM", "6PM", "8PM"], data.results || [], { canEdit: true });
+}
+
 async function loadDashboard() {
+  const todayStr = getTodayIndiaIso();
+  loadSlotResultsStrip("dashboardSlotResultsBar", todayStr);
   const [statsRes, analyticsRes] = await Promise.all([
     api("/api/dashboard/stats"),
     api("/api/dashboard/analytics?days=7"),
@@ -244,23 +267,46 @@ async function loadGroups() {
     .map((g) => {
       const code = escapeHtml(g.code);
       const times = escapeHtml((g.times || []).join(", ") || "—");
+      const timesCsv = escapeHtml((g.times || []).join(","));
+      const agentsCsv = escapeHtml((g.agent_ids || []).join(","));
       const editBtn = managersCanEditGroups
-        ? `<button type="button" class="btn btn-secondary btn-sm" onclick="event.stopPropagation();openEditGroup('${g.code}', '${(g.times || []).join(",")}', '${(g.agent_ids || []).join(",")}')"><i class="fa-solid fa-pen"></i> Edit</button>`
+        ? `<button type="button" class="btn btn-secondary btn-sm" data-mgr-edit="${code}" data-times="${timesCsv}" data-agents="${agentsCsv}"><i class="fa-solid fa-pen"></i> Edit</button>`
         : "";
-      return `<article class="entity-card entity-card--group" role="button" tabindex="0" onclick="openGroupSlots('${g.code}')">
+      return `<article class="entity-card entity-card--group" role="button" tabindex="0" data-mgr-open="${code}">
         <div class="entity-card-top"><h3>${code}</h3></div>
         <p class="entity-card-times"><i class="fa-solid fa-clock"></i> ${times}</p>
         <div class="entity-card-actions">
-          <button type="button" class="btn btn-primary btn-sm" onclick="event.stopPropagation();openGroupSlots('${g.code}')"><i class="fa-solid fa-clock"></i> Slots</button>
+          <button type="button" class="btn btn-primary btn-sm" data-mgr-open="${code}"><i class="fa-solid fa-clock"></i> Slots</button>
           ${editBtn}
         </div>
       </article>`;
     })
     .join("");
+  if (!wrap._mgrDelegated) {
+    wrap._mgrDelegated = true;
+    wrap.addEventListener("click", (e) => {
+      const editBtnEl = e.target.closest("[data-mgr-edit]");
+      if (editBtnEl) {
+        e.stopPropagation();
+        openEditGroup(
+          editBtnEl.getAttribute("data-mgr-edit") || "",
+          editBtnEl.getAttribute("data-times") || "",
+          editBtnEl.getAttribute("data-agents") || ""
+        );
+        return;
+      }
+      const openEl = e.target.closest("[data-mgr-open]");
+      if (openEl) {
+        e.stopPropagation();
+        openGroupSlots(openEl.getAttribute("data-mgr-open") || "");
+      }
+    });
+  }
 }
 
 async function loadSessions() {
   const date = document.getElementById("sessionDate").value;
+  loadSlotResultsStrip("sessionsSlotResultsBar", date);
   const res = await api(`/api/sessions/raw?date=${encodeURIComponent(date)}`);
   if (!res) return;
   const rows = await res.json();
@@ -273,17 +319,21 @@ async function loadSessions() {
     .map((s) => {
       const excel =
         s.status === "excel_ready" && s.excel_path
-          ? `<button class="btn btn-success btn-sm" onclick="downloadExcel(${s.id})"><i class="fa-solid fa-download"></i></button>`
+          ? `<button class="btn btn-success btn-sm" onclick="downloadExcel(${s.id})" title="Download Bot Excel"><i class="fa-solid fa-download"></i> Bot Excel</button>`
           : s.status === "excel_ready"
             ? `<span class="badge badge-excel_ready">Ready</span>`
-            : "—";
+            : "";
+      const billingBtns =
+        typeof renderSessionBillingActionsHtml === "function"
+          ? renderSessionBillingActionsHtml(s, { role: "manager", dateStr: date })
+          : "";
       return `<tr>
         <td>${s.id}</td>
         <td>${escapeHtml(s.group_code)}</td>
         <td>${escapeHtml(s.slot)}</td>
         <td>${escapeHtml(s.status)}</td>
         <td>${escapeHtml(s.message_count || 0)}</td>
-        <td>${excel}</td>
+        <td><div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">${excel}${billingBtns || (!excel ? "—" : "")}</div></td>
       </tr>`;
     })
     .join("");
@@ -314,7 +364,7 @@ function openGroupSlots(code) {
   const page = document.getElementById("page-group-slots");
   page.hidden = false;
   const dateInput = document.getElementById("groupSlotPageDate");
-  if (dateInput && !dateInput.value) dateInput.value = new Date().toISOString().split("T")[0];
+  if (dateInput && !dateInput.value) dateInput.value = getTodayIndiaIso();
   setPageChrome("groups");
   document.getElementById("pageTitle").textContent = `${groupSlotDetailCode} · slots`;
   reloadGroupSlotsPage();
@@ -341,6 +391,7 @@ async function reloadGroupSlotsPage() {
   }
   const data = await res.json();
   document.getElementById("groupSlotPageTitle").textContent = `${data.code} · time slots · ${data.date}`;
+  loadSlotResultsStrip("groupSlotsResultsBar", data.date);
   renderGroupSlotCards(data);
 }
 
@@ -364,16 +415,20 @@ function renderGroupSlotCards(data) {
       const statusLabel = escapeHtml(String(session.status).replace(/_/g, " "));
       const excelBtn =
         session.status === "excel_ready" && session.has_excel
-          ? `<button type="button" class="btn btn-success btn-sm" onclick="downloadExcel(${session.id})"><i class="fa-solid fa-download"></i> Excel</button>`
+          ? `<button type="button" class="btn btn-success btn-sm" onclick="downloadExcel(${session.id})"><i class="fa-solid fa-download"></i> Bot Excel</button>`
           : session.status === "excel_ready"
             ? `<span class="badge badge-excel_ready">Excel ready</span>`
             : "";
+      const inAppBilling =
+        typeof renderSessionBillingActionsHtml === "function"
+          ? renderSessionBillingActionsHtml({ ...session, slot }, { role: "manager", dateStr: data.date })
+          : "";
       let billBlock = "";
       if (session.has_bill) {
         const vUrl = billViewUrl(session.id);
         billBlock = `
         <div class="slot-bill-block">
-          <p class="slot-bill-label"><strong>Final bill</strong></p>
+          <p class="slot-bill-label"><strong>Manual bill image</strong></p>
           <div class="slot-bill-thumb-wrap">
             <img src="${vUrl}" alt="" class="slot-bill-thumb" loading="lazy" onclick="openBillPreview(${session.id})" />
           </div>
@@ -385,19 +440,22 @@ function renderGroupSlotCards(data) {
         </div>`;
       } else {
         billBlock = `
-        <div class="slot-bill-block">
-          <p class="slot-bill-label"><strong>Final bill</strong></p>
-          <button type="button" class="btn btn-primary btn-sm" onclick="triggerBillUpload(${session.id})"><i class="fa-solid fa-upload"></i> Upload bill</button>
-        </div>`;
+        <details class="slot-bill-block" style="margin-top:8px">
+          <summary class="muted small" style="cursor:pointer">Manual bill image fallback</summary>
+          <div style="margin-top:8px">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="triggerBillUpload(${session.id})"><i class="fa-solid fa-upload"></i> Upload image</button>
+          </div>
+        </details>`;
       }
       return `<article class="slot-card">
         <h4><span>${slotEsc}</span><span class="badge badge-${session.status}">${statusLabel}</span></h4>
         <div class="slot-card-meta">
           <span><strong>Messages:</strong> ${session.message_count ?? 0}</span>
           <span><strong>Owner:</strong> ${escapeHtml(session.owner_phone || "—")}</span>
+          ${session.slot_result ? `<span><strong>Result:</strong> <code>${escapeHtml(session.slot_result)}</code></span>` : ""}
           <span><strong>Started:</strong> ${escapeHtml(formatSessionDateTime(session.created_at))}</span>
         </div>
-        <div class="slot-card-actions">${excelBtn}</div>
+        <div class="slot-card-actions" style="flex-wrap:wrap;gap:6px">${excelBtn}${inAppBilling}</div>
         ${billBlock}
       </article>`;
     })
@@ -537,7 +595,15 @@ connectLiveUpdates(refreshVisibleView);
 document.addEventListener("DOMContentLoaded", async () => {
   const ok = await ensureManager();
   if (!ok) return;
-  const today = new Date().toISOString().split("T")[0];
+  if (typeof bindBillingActionDelegation === "function") {
+    bindBillingActionDelegation({
+      showToast,
+      onRefresh: refreshVisibleView,
+      onLegacyBillView: openBillPreview,
+      onLegacyBillDownload: downloadSessionBill,
+    });
+  }
+  const today = getTodayIndiaIso();
   document.getElementById("sessionDate").value = today;
   setPageChrome("dashboard");
 

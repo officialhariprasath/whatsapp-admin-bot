@@ -78,13 +78,15 @@
               </label>
             </div>
           </div>
-          <p class="group-slots-sub">Download Excel when ready and upload the final bill image for each session.</p>
+          <p class="group-slots-sub">Download Bot Excel, upload Kaggle Model Excel, validate SIs in-app, and generate Final Bills.</p>
         </div>
+        <div id="groupSlotsResultsBar"></div>
         <div id="groupSlotCards" class="slot-card-grid"></div>
       </div>
 
       <div id="mainTabsBundle">
       <section id="tab-dashboard" class="tab active">
+        <div id="dashboardSlotResultsBar"></div>
         <div class="stats-grid">
           <div class="stat-card">
             <div class="stat-icon bg-blue"><i class="fa-solid fa-users"></i></div>
@@ -135,6 +137,7 @@
       </section>
 
       <section id="tab-sessions" class="tab">
+        <div id="sessionsSlotResultsBar"></div>
         <div class="card">
           <div class="card-header">
             <h3>Your sessions</h3>
@@ -143,7 +146,7 @@
           <div class="table-responsive">
             <table class="data-table">
               <thead>
-                <tr><th>ID</th><th>Group</th><th>Slot</th><th>Status</th><th>Messages</th><th>Excel</th></tr>
+                <tr><th>ID</th><th>Group</th><th>Slot</th><th>Status</th><th>Messages</th><th>Billing &amp; Excel</th></tr>
               </thead>
               <tbody id="sessionsTable"><tr><td colspan="6" class="empty">Loading...</td></tr></tbody>
             </table>
@@ -242,6 +245,8 @@
   <script src="/live-updates.js"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.7/dist/chart.umd.min.js"></script>
   <script src="/slot-progress.js"></script>
+  <script src="/final-bill.js"></script>
+  <script src="/validation-modal.js"></script>
   <script src="/manager.js"></script>
 </body>
 </html>

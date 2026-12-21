@@ -43,6 +43,21 @@ const {
   createSerialJobQueue,
   createThrottledNotifier,
 } = require("./pipeline");
+const {
+  VALID_BOARDS,
+  TICKET_KEYS,
+  DEFAULT_RATE_CONFIG,
+  vbaVal,
+  stripXmlControlChars,
+  extractResult4D,
+  parseFilenameMeta,
+  buildEditedJsonString,
+  parseModelWorkbook,
+  calculateKlReport,
+  buildValidatedWorkbook,
+  aggregateKlReports,
+  buildKlSummaryWorkbook,
+} = require("./kl-engine");
 const WHATSAPP_DENIED =
   "This WhatsApp number is not registered. Ask an admin to add you as an agent.";
 const whatsappOutbox = [];
@@ -90,7 +105,18 @@ const app = express();
 const httpServer = createServer(app);
 const io = new Server(httpServer, { cors: { origin: "*" } });
 
-app.use(express.json());
+app.use((req, res, next) => {
+  res.setHeader("X-Content-Type-Options", "nosniff");
+  next();
+});
+app.use(
+  express.json({
+    limit: "1mb",
+    verify: (req, _res, buf) => {
+      req.rawBody = buf;
+    },
+  })
+);
 app.use(cors());
 
 app.get("/group/:code/slots", (req, res) => {
@@ -112,7 +138,15 @@ app.get("/pricing", (req, res) => {
   res.sendFile(path.join(__dirname, "public", "pricing.html"));
 });
 
-app.use(express.static("public"));
+app.use(
+  express.static("public", {
+    setHeaders: (res, filePath) => {
+      if (/\.(html|js|css)$/i.test(filePath)) {
+        res.setHeader("Cache-Control", "no-cache");
+      }
+    },
+  })
+);
 
 const userState = {}; // in-memory cache; DB whatsapp_picks is the source of truth
 
@@ -153,8 +187,11 @@ async function notifyGroupOrg(groupCode) {
 
 const EXPORTS_DIR = path.join(__dirname, "exports");
 const BILLS_DIR = path.join(__dirname, "uploads", "bills");
+const MODEL_EXCELS_DIR = path.join(__dirname, "uploads", "model_excels");
+const VALIDATED_EXCELS_DIR = path.join(__dirname, "uploads", "validated_excels");
 const SESSION_TEMPLATE_PATH = path.join(__dirname, "template_excel", "lottery_output.xlsm");
 const XLSM_MIME = "application/vnd.ms-excel.sheet.macroEnabled.12";
+const XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
 const xmlParser = new XMLParser({ ignoreAttributes: false, attributeNamePrefix: "@_" });
 const xmlBuilder = new XMLBuilder({ ignoreAttributes: false, attributeNamePrefix: "@_" });
 
@@ -164,6 +201,14 @@ function ensureExportsDir() {
 
 function ensureBillsDir() {
   fs.mkdirSync(BILLS_DIR, { recursive: true });
+}
+
+function ensureModelExcelsDir() {
+  fs.mkdirSync(MODEL_EXCELS_DIR, { recursive: true });
+}
+
+function ensureValidatedExcelsDir() {
+  fs.mkdirSync(VALIDATED_EXCELS_DIR, { recursive: true });
 }
 
 function mimeFromBillPath(filePath) {
@@ -197,6 +242,31 @@ const billImageUpload = multer({
     else cb(new Error("Only JPEG, PNG, GIF, or WebP images are allowed"));
   },
 });
+
+const modelExcelUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024 },
+  fileFilter: (req, file, cb) => {
+    const ext = path.extname(file.originalname || "").toLowerCase();
+    if ([".xlsm", ".xlsx"].includes(ext)) cb(null, true);
+    else cb(new Error("Only .xlsm or .xlsx Excel files are allowed"));
+  },
+});
+
+const EXPECTED_DIGITS_BY_BOARD = {
+  A: 1,
+  B: 1,
+  C: 1,
+  "1DALL": 1,
+  AB: 2,
+  BC: 2,
+  AC: 2,
+  "2DALL": 2,
+  ABC: 3,
+  "3DBox": 3,
+  DABC: 4,
+  "4DBox": 4,
+};
 
 async function userCanAccessGroup(user, groupCode) {
   if (!user) return false;
@@ -248,9 +318,39 @@ async function assertGroupAccess(req, res, code) {
   return true;
 }
 
+function parsePositiveIntId(v) {
+  if (typeof v !== "string" && typeof v !== "number") return null;
+  const s = String(v).trim();
+  if (!/^[1-9]\d{0,9}$/.test(s)) return null;
+  const n = Number(s);
+  return Number.isSafeInteger(n) && n <= 2147483647 ? n : null;
+}
+
+function safeStr(v) {
+  if (typeof v === "string") return v;
+  if (typeof v === "number" || typeof v === "boolean") return String(v);
+  return "";
+}
+
+function isValidGroupCode(s) {
+  return typeof s === "string" && /^[A-Z0-9_-]{1,40}$/.test(s);
+}
+
+function normalizeTimesList(times) {
+  if (!Array.isArray(times) || times.length === 0 || times.length > 24) return null;
+  const out = [];
+  for (const t of times) {
+    if (typeof t !== "string") return null;
+    const clean = t.trim().toUpperCase();
+    if (!clean || !/^[A-Z0-9: _-]{1,16}$/.test(clean)) return null;
+    out.push(clean);
+  }
+  return out;
+}
+
 async function loadSessionBillForRequest(req, res) {
-  const sessionId = Number(req.params.id);
-  if (!Number.isFinite(sessionId)) {
+  const sessionId = parsePositiveIntId(req.params.id);
+  if (!sessionId) {
     res.status(400).json({ error: "Invalid session" });
     return null;
   }
@@ -268,20 +368,24 @@ async function loadSessionBillForRequest(req, res) {
 
 /** Admin or manager may upload/remove bills (manager must own the group). */
 async function requireAdminOrManagerBillAccess(req, res, next) {
-  if (req.user?.role !== "manager" && req.user?.role !== "admin") {
-    return res.status(403).json({ error: "Managers or admin only" });
+  try {
+    if (req.user?.role !== "manager" && req.user?.role !== "admin") {
+      return res.status(403).json({ error: "Managers or admin only" });
+    }
+    const sessionId = parsePositiveIntId(req.params.id);
+    if (!sessionId) {
+      return res.status(400).json({ error: "Invalid session" });
+    }
+    const session = await db.getSessionById(sessionId);
+    if (!session) return res.status(404).json({ error: "Session not found" });
+    if (!(await userCanAccessGroup(req.user, session.group_code))) {
+      return res.status(403).json({ error: "Forbidden" });
+    }
+    req.billSession = session;
+    next();
+  } catch (err) {
+    res.status(500).json({ error: err.message });
   }
-  const sessionId = Number(req.params.id);
-  if (!Number.isFinite(sessionId)) {
-    return res.status(400).json({ error: "Invalid session" });
-  }
-  const session = await db.getSessionById(sessionId);
-  if (!session) return res.status(404).json({ error: "Session not found" });
-  if (!(await userCanAccessGroup(req.user, session.group_code))) {
-    return res.status(403).json({ error: "Forbidden" });
-  }
-  req.billSession = session;
-  next();
 }
 
 async function uploadWhatsAppMediaForDocument(filePath, fileName) {
@@ -375,7 +479,10 @@ async function buildSessionWorkbookFromTemplate(messages, outputPath) {
   const targetRel = relationships.find((r) => r["@_Id"] === targetRelId);
   if (!targetRel) throw new Error("Raw_Output relationship not found in workbook.xml.rels");
 
-  const sheetPath = path.posix.join("xl", targetRel["@_Target"].replace(/^\/+/, ""));
+  const cleanRelTarget = String(targetRel["@_Target"] || "").replace(/^\/+/, "");
+  const sheetPath = cleanRelTarget.startsWith("xl/")
+    ? cleanRelTarget
+    : path.posix.join("xl", cleanRelTarget);
   const sheetXml = await zip.file(sheetPath).async("string");
   const wsObj = xmlParser.parse(sheetXml);
   const worksheet = wsObj.worksheet;
@@ -415,7 +522,7 @@ async function buildSessionWorkbookFromTemplate(messages, outputPath) {
     const bCell = {
       "@_r": `B${rowNum}`,
       "@_t": "inlineStr",
-      is: { t: m.content || "" },
+      is: { t: { "@_xml:space": "preserve", "#text": stripXmlControlChars(m.content || "") } },
     };
 
     row.c = [aCell, bCell, ...otherCells];
@@ -554,8 +661,15 @@ app.get("/webhook", (req, res) => {
   const token = req.query["hub.verify_token"];
   const challenge = req.query["hub.challenge"];
 
-  if (mode && token === process.env.VERIFY_TOKEN) {
-    return res.status(200).send(challenge);
+  if (
+    Boolean(process.env.VERIFY_TOKEN) &&
+    typeof mode === "string" &&
+    mode.length > 0 &&
+    typeof token === "string" &&
+    typeof challenge === "string" &&
+    tokensEqual(token, process.env.VERIFY_TOKEN)
+  ) {
+    return res.status(200).type("text/plain").send(challenge);
   }
   res.sendStatus(403);
 });
@@ -564,6 +678,20 @@ app.get("/webhook", (req, res) => {
 // Each message is saved to webhook_inbox (deduped by WhatsApp id) before Meta gets 200;
 // the real work runs afterwards, in order per sender.
 app.post("/webhook", async (req, res) => {
+  const webhookSecret = process.env.WHATSAPP_APP_SECRET || process.env.META_APP_SECRET || "";
+  if (webhookSecret && !whatsappStubEnabled()) {
+    const sigHeader = String(req.headers["x-hub-signature-256"] || "");
+    const expected =
+      "sha256=" +
+      crypto
+        .createHmac("sha256", webhookSecret)
+        .update(req.rawBody || Buffer.alloc(0))
+        .digest("hex");
+    if (!tokensEqual(sigHeader, expected)) {
+      return res.sendStatus(401);
+    }
+  }
+
   const messages = extractMessages(req.body);
   if (!messages.length) return res.sendStatus(200);
 
@@ -855,7 +983,8 @@ async function exportSession(sessionId) {
   const session = await db.getSessionById(sessionId);
   if (!session || session.export_state !== "queued") return;
 
-  const fileName = `${session.id}_${session.group_code}_${dateOnlyText(session.session_date)}_${session.slot}.xlsm`;
+  const fileName = `${session.id}_${session.group_code}_${dateOnlyText(session.session_date)}_${session.slot}.xlsm`
+    .replace(/[^\w.-]+/g, "_");
   const filePath = path.join(EXPORTS_DIR, fileName);
   let messages;
   try {
@@ -929,9 +1058,10 @@ async function waitForPipelineIdle() {
 // ---------------- AUTH: LOGIN ----------------
 app.post("/api/login", async (req, res) => {
   try {
-    const { role, password } = req.body || {};
-    const identifier = loginIdentifier(req.body || {});
-    if (!identifier || !password) {
+    const bodyObj = req.body && typeof req.body === "object" && !Array.isArray(req.body) ? req.body : {};
+    const { role, password } = bodyObj;
+    const identifier = loginIdentifier(bodyObj);
+    if (!identifier || typeof password !== "string" || !password || password.length > 256) {
       return res.status(400).json({ error: "Username or phone, and password, are required" });
     }
 
@@ -1072,18 +1202,19 @@ app.get("/api/groups", resolveUser, async (req, res) => {
 
 app.post("/api/groups", resolveUser, requireAdmin, async (req, res) => {
   try {
-    const { code, times, agentIds, managerIds } = req.body;
-    if (!code || !Array.isArray(times) || times.length === 0) {
+    const { code, times, agentIds, managerIds } = req.body || {};
+    const normalized = typeof code === "string" ? code.trim().toUpperCase() : "";
+    const cleanTimes = normalizeTimesList(times);
+    if (!isValidGroupCode(normalized) || !cleanTimes) {
       return res.status(400).json({ error: "Invalid group data" });
     }
-    const normalized = code.trim().toUpperCase();
     if (await db.getGroup(normalized)) {
       return res.status(409).json({ error: "Group code already exists" });
     }
     const orgId = req.user.orgId;
     await db.addGroup(
       normalized,
-      times,
+      cleanTimes,
       await db.filterIdsInOrg("agents", Array.isArray(agentIds) ? agentIds : [], orgId),
       await db.filterIdsInOrg("managers", Array.isArray(managerIds) ? managerIds : [], orgId),
       orgId
@@ -1097,25 +1228,26 @@ app.post("/api/groups", resolveUser, requireAdmin, async (req, res) => {
 
 app.put("/api/groups/:code", resolveUser, async (req, res) => {
   try {
-    const { newCode, times, agentIds, managerIds } = req.body;
-    if (!newCode || !Array.isArray(times) || times.length === 0) {
+    const { newCode, times, agentIds, managerIds } = req.body || {};
+    const target = typeof newCode === "string" ? newCode.trim().toUpperCase() : "";
+    const cleanTimes = normalizeTimesList(times);
+    if (!isValidGroupCode(target) || !cleanTimes) {
       return res.status(400).json({ error: "Invalid group data" });
     }
-    const code = req.params.code;
+    const code = String(req.params.code || "").trim();
 
     const orgId = req.user.orgId;
     if (req.user.role === "admin") {
       if (!(await db.groupInOrg(code, orgId))) {
         return res.status(404).json({ error: "Group not found" });
       }
-      const target = newCode.trim().toUpperCase();
       if (target !== code.trim().toUpperCase() && (await db.getGroup(target))) {
         return res.status(409).json({ error: "Group code already exists" });
       }
       await db.updateGroup(
         code,
         target,
-        times,
+        cleanTimes,
         Array.isArray(agentIds) ? await db.filterIdsInOrg("agents", agentIds, orgId) : undefined,
         Array.isArray(managerIds) ? await db.filterIdsInOrg("managers", managerIds, orgId) : undefined
       );
@@ -1132,7 +1264,7 @@ app.put("/api/groups/:code", resolveUser, async (req, res) => {
       if (!(await db.managerCanAccessGroup(req.user.managerId, code))) {
         return res.status(403).json({ error: "Forbidden" });
       }
-      if (newCode.trim().toUpperCase() !== code.trim().toUpperCase()) {
+      if (target !== code.trim().toUpperCase()) {
         return res.status(403).json({ error: "Managers cannot rename groups" });
       }
       if (managerIds !== undefined) {
@@ -1141,7 +1273,7 @@ app.put("/api/groups/:code", resolveUser, async (req, res) => {
       await db.updateGroup(
         code,
         code.trim().toUpperCase(),
-        times,
+        cleanTimes,
         Array.isArray(agentIds) ? await db.filterIdsInOrg("agents", agentIds, orgId) : undefined,
         undefined
       );
@@ -1160,6 +1292,15 @@ app.delete("/api/groups/:code", resolveUser, requireAdmin, async (req, res) => {
     if (!(await db.groupInOrg(req.params.code, req.user.orgId))) {
       return res.status(404).json({ error: "Group not found" });
     }
+    const groupSessions = await db.getSessionsByGroup(req.params.code);
+    for (const s of groupSessions) {
+      unlinkQuietly(s.bill_image_path);
+      unlinkQuietly(s.excel_path);
+      unlinkQuietly(s.model_excel_path);
+      unlinkQuietly(s.validated_excel_path);
+      unlinkQuietly(path.join(VALIDATED_EXCELS_DIR, `validated_${s.id}.xlsm`));
+      unlinkQuietly(path.join(VALIDATED_EXCELS_DIR, `validated_${s.id}.xlsx`));
+    }
     await db.deleteGroup(req.params.code);
     groupOrgCache.clear();
     notifyOrg(req.user.orgId);
@@ -1172,7 +1313,8 @@ app.delete("/api/groups/:code", resolveUser, requireAdmin, async (req, res) => {
 // ---------------- API: DASHBOARD ----------------
 app.get("/api/dashboard/sessions", resolveUser, async (req, res) => {
   try {
-    const date = req.query.date || today();
+    const date = resolveDateParam(req.query.date);
+    if (!date) return res.status(400).json({ error: "Invalid date (YYYY-MM-DD)" });
     const sessions = await sessionsForUser(req.user, date);
     const groups = await groupsForUser(req.user);
 
@@ -1196,7 +1338,8 @@ app.get("/api/dashboard/groups/:code/slot-detail", resolveUser, async (req, res)
       .trim()
       .toUpperCase();
     if (!code) return res.status(400).json({ error: "Invalid group code" });
-    const date = req.query.date || today();
+    const date = resolveDateParam(req.query.date);
+    if (!date) return res.status(400).json({ error: "Invalid date (YYYY-MM-DD)" });
     const group = await db.getGroup(code);
     if (!group) return res.status(404).json({ error: "Group not found" });
     if (!(await assertGroupAccess(req, res, code))) return;
@@ -1223,6 +1366,15 @@ app.get("/api/dashboard/groups/:code/slot-detail", resolveUser, async (req, res)
               ended_at: session.ended_at,
               has_excel: Boolean(session.excel_path),
               has_bill: Boolean(session.bill_image_path),
+              has_model_excel: Boolean(session.model_excel_path || session.model_uploaded_at),
+              total_si: Number(session.total_si) || 0,
+              approved_si: Number(session.approved_si) || 0,
+              edited_si: Number(session.edited_si) || 0,
+              is_validated:
+                Boolean(session.validated_at) ||
+                (Boolean(session.model_excel_path || session.model_uploaded_at) &&
+                  (Number(session.approved_si) || 0) === (Number(session.total_si) || 0)),
+              slot_result: session.slot_result || null,
             }
           : null,
       };
@@ -1240,11 +1392,20 @@ app.get("/api/dashboard/groups/:code/slot-detail", resolveUser, async (req, res)
 
 app.get("/api/dashboard/sessions/:id", resolveUser, async (req, res) => {
   try {
-    const session = await db.getSessionById(req.params.id);
+    const sid = parsePositiveIntId(req.params.id);
+    if (!sid) return res.status(400).json({ error: "Invalid session id" });
+    const session = await db.getSessionById(sid);
     if (!session) return res.status(404).json({ error: "Session not found" });
     if (!(await assertGroupAccess(req, res, session.group_code))) return;
     const messages = await db.getMessages(session.id);
-    res.json({ ...session, messages });
+    const { excel_path, bill_image_path, model_excel_path, validated_excel_path, ...rest } = session;
+    res.json({
+      ...rest,
+      has_excel: Boolean(excel_path),
+      has_bill: Boolean(bill_image_path),
+      has_model_excel: Boolean(model_excel_path || rest.model_uploaded_at),
+      messages,
+    });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1350,6 +1511,641 @@ app.get("/api/sessions/:id/bill/file", resolveUser, async (req, res) => {
   }
 });
 
+// ---------------- API: IN-APP BILLING (MODEL UPLOAD, VALIDATION, RESULTS, FINAL BILL, KL SUMMARY) ----------------
+
+function actorLabel(user) {
+  if (!user) return "unknown";
+  return String(user.username || user.role || "user").slice(0, 80);
+}
+
+function isIsoDateStr(s) {
+  if (typeof s !== "string") return false;
+  const t = s.trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(t)) return false;
+  const d = new Date(`${t}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === t;
+}
+
+function resolveDateParam(raw, fallback = today()) {
+  if (raw === undefined || raw === null || raw === "") return fallback;
+  if (typeof raw !== "string") return null;
+  const t = raw.trim();
+  return isIsoDateStr(t) ? t : null;
+}
+
+function requireAdminOrManagerRole(req, res, next) {
+  if (req.user?.role !== "admin" && req.user?.role !== "manager") {
+    return res.status(403).json({ error: "Admin or manager access required" });
+  }
+  next();
+}
+
+app.post(
+  "/api/sessions/:id/model-excel",
+  resolveUser,
+  requireAdminOrManagerBillAccess,
+  (req, res, next) => {
+    modelExcelUpload.single("file")(req, res, (err) => {
+      if (err) return res.status(400).json({ error: err.message || "Excel upload failed" });
+      next();
+    });
+  },
+  async (req, res) => {
+    try {
+      if (!req.file || !req.file.buffer) {
+        return res.status(400).json({ error: "No Excel file uploaded" });
+      }
+      const session = req.billSession;
+      if (["idle", "started", "receiving"].includes(String(session.status || ""))) {
+        return res.status(409).json({
+          code: "SESSION_ACTIVE",
+          error: "Session is still active. Send /end first before uploading Model Excel.",
+        });
+      }
+      const sessionDate = dateOnlyText(session.session_date);
+      const force = req.query.force === "1" || safeStr(req.body?.force) === "1";
+      const rawMode = safeStr(typeof req.query.mode === "string" ? req.query.mode : req.body?.mode).trim();
+      if (
+        (Number(session.approved_si) || 0) > 0 &&
+        rawMode !== "keep_approved" &&
+        rawMode !== "reset"
+      ) {
+        return res.status(409).json({
+          code: "OVERWRITE_MODE_REQUIRED",
+          error: `This session already has ${session.approved_si} approved SI(s). Choose keep_approved or reset.`,
+          approvedSi: Number(session.approved_si) || 0,
+          totalSi: Number(session.total_si) || 0,
+        });
+      }
+      const mode = rawMode === "keep_approved" ? "keep_approved" : "reset";
+
+      if (!force) {
+        const meta = parseFilenameMeta(req.file.originalname);
+        if (meta) {
+          const groupMismatch = meta.groupCode.toUpperCase() !== String(session.group_code || "").toUpperCase();
+          const slotMismatch = meta.slot.toUpperCase() !== String(session.slot || "").toUpperCase();
+          const dateMismatch = meta.date !== sessionDate;
+          if (groupMismatch || slotMismatch || dateMismatch) {
+            return res.status(409).json({
+              code: "FILENAME_MISMATCH",
+              error: `Filename (${meta.groupCode} · ${meta.date} · ${meta.slot}) does not match session (${session.group_code} · ${sessionDate} · ${session.slot}). Confirm to upload anyway.`,
+              expected: { groupCode: session.group_code, date: sessionDate, slot: session.slot },
+              detected: meta,
+            });
+          }
+        }
+      }
+
+      let parsed;
+      try {
+        parsed = parseModelWorkbook(req.file.buffer);
+      } catch (parseErr) {
+        return res.status(400).json({ error: parseErr.message });
+      }
+
+      ensureModelExcelsDir();
+      const ext = path.extname(req.file.originalname || "").toLowerCase() === ".xlsx" ? ".xlsx" : ".xlsm";
+      const savedPath = path.join(MODEL_EXCELS_DIR, `model_${session.id}_${Date.now()}${ext}`);
+      fs.writeFileSync(savedPath, req.file.buffer);
+
+      const oldModelPath = session.model_excel_path;
+      const oldValidatedPath = session.validated_excel_path;
+
+      let updated;
+      try {
+        updated = await db.replaceSessionSiItems(session.id, parsed.siBlocks, {
+          mode,
+          modelExcelPath: savedPath,
+          resumeLogMap: mode === "reset" ? parsed.resumeLogMap : null,
+          editedLogSet: mode === "reset" ? parsed.editedLogSet : null,
+        });
+      } catch (dbErr) {
+        unlinkQuietly(savedPath);
+        throw dbErr;
+      }
+
+      if (oldModelPath && oldModelPath !== savedPath) unlinkQuietly(oldModelPath);
+      if (oldValidatedPath) unlinkQuietly(oldValidatedPath);
+      unlinkQuietly(path.join(VALIDATED_EXCELS_DIR, `validated_${session.id}.xlsm`));
+      unlinkQuietly(path.join(VALIDATED_EXCELS_DIR, `validated_${session.id}.xlsx`));
+
+      notifyOrg(req.user.orgId);
+      res.json({
+        success: true,
+        sessionId: session.id,
+        totalSi: updated.total_si,
+        approvedSi: updated.approved_si,
+        editedSi: updated.edited_si,
+        isValidated: Boolean(updated.validated_at),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err.message });
+    }
+  }
+);
+
+app.get("/api/sessions/:id/validation", resolveUser, requireAdminOrManagerBillAccess, async (req, res) => {
+  try {
+    const session = await db.getSessionById(Number(req.params.id));
+    if (!session) return res.status(404).json({ error: "Session not found" });
+    if (!session.model_excel_path && !session.model_uploaded_at) {
+      return res.status(404).json({ error: "Model Excel has not been uploaded yet" });
+    }
+    const items = await db.getSessionSiItems(session.id);
+    const firstUnapproved = items.find((it) => !it.is_approved);
+    res.json({
+      session: {
+        id: session.id,
+        group_code: session.group_code,
+        slot: session.slot,
+        session_date: dateOnlyText(session.session_date),
+        total_si: session.total_si,
+        approved_si: session.approved_si,
+        edited_si: session.edited_si,
+        is_validated: Boolean(session.validated_at) || session.approved_si === session.total_si,
+      },
+      slotResult: session.slot_result || null,
+      validBoards: VALID_BOARDS,
+      items,
+      resumeSiNo: firstUnapproved ? firstUnapproved.si_no : items[0]?.si_no || 1,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put("/api/sessions/:id/validation/:siNo", resolveUser, requireAdminOrManagerBillAccess, async (req, res) => {
+  try {
+    const sessionId = parsePositiveIntId(req.params.id);
+    const siNo = parsePositiveIntId(req.params.siNo);
+    if (!sessionId || !siNo) {
+      return res.status(400).json({ error: "Invalid SI number" });
+    }
+    const existing = await db.getSessionSiItem(sessionId, siNo);
+    if (!existing) {
+      return res.status(404).json({ error: `SI.No ${siNo} not found in this session` });
+    }
+    if (!Array.isArray(req.body?.rows)) {
+      return res.status(400).json({ error: "rows array is required" });
+    }
+    if (req.body.rows.length > 500) {
+      return res.status(400).json({ error: "Maximum 500 bet rows allowed per SI" });
+    }
+
+    const confirmNa = Boolean(req.body.confirmNa);
+    const cleanRows = [];
+    for (let i = 0; i < req.body.rows.length; i++) {
+      const r = req.body.rows[i] || {};
+      const board = safeStr(r.board).trim();
+      const no = safeStr(r.no).trim();
+      const isNa = board.toLowerCase() === "na" || no.toLowerCase() === "na";
+      if (isNa) {
+        if (!confirmNa) {
+          return res.status(400).json({
+            code: "NA_CONFIRM_REQUIRED",
+            error: `Row ${i + 1} contains 'Na'. Edit or delete the row, or confirm skipping 'Na'.`,
+          });
+        }
+        if (board.length > 16 || no.length > 32) {
+          return res.status(400).json({ error: `Row ${i + 1}: invalid 'Na' field length` });
+        }
+        const naPrice = vbaVal(r.price);
+        const naSet = vbaVal(r.set);
+        if (
+          naPrice < 0 ||
+          naSet < 0 ||
+          naPrice > 1000000 ||
+          naSet > 1000000 ||
+          safeStr(r.price).trim().startsWith("-") ||
+          safeStr(r.set).trim().startsWith("-")
+        ) {
+          return res.status(400).json({ error: `Row ${i + 1}: price and set cannot be negative or out of bounds` });
+        }
+        cleanRows.push({ board, no, price: naPrice, set: naSet });
+        continue;
+      }
+      if (!VALID_BOARDS.includes(board)) {
+        return res.status(400).json({ error: `Row ${i + 1}: invalid board '${board}'` });
+      }
+      const expDigits = EXPECTED_DIGITS_BY_BOARD[board];
+      if (!/^\d+$/.test(no) || no.length !== expDigits) {
+        return res.status(400).json({
+          error: `Row ${i + 1}: board '${board}' requires a ${expDigits}-digit number (got '${no}')`,
+        });
+      }
+      const price = vbaVal(r.price);
+      const set = vbaVal(r.set);
+      if (price <= 0 || set <= 0 || price > 1000000 || set > 1000000) {
+        return res.status(400).json({
+          error: `Row ${i + 1}: price and set must be positive numbers (max 1,000,000)`,
+        });
+      }
+      cleanRows.push({ board, no, price, set });
+    }
+
+    const autoEdited = buildEditedJsonString(cleanRows) !== buildEditedJsonString(existing.raw_rows);
+    const wasEdited = Boolean(req.body.wasEdited) || autoEdited;
+
+    const result = await db.approveSessionSiItem(sessionId, siNo, {
+      approvedRows: cleanRows,
+      wasEdited,
+      approvedBy: actorLabel(req.user),
+    });
+    if (!result) {
+      return res.status(404).json({ error: `SI.No ${siNo} not found in this session` });
+    }
+    notifyOrg(req.user.orgId);
+    res.json({ success: true, item: result.item, session: result.session });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/sessions/:id/final-bill", resolveUser, async (req, res) => {
+  try {
+    const sessionId = parsePositiveIntId(req.params.id);
+    if (!sessionId) return res.status(400).json({ error: "Invalid session" });
+    const session = await db.getSessionById(sessionId);
+    if (!session) return res.status(404).json({ error: "Session not found" });
+    if (!(await assertGroupAccess(req, res, session.group_code))) return;
+
+    const hasModel = Boolean(session.model_excel_path || session.model_uploaded_at);
+    if (!hasModel) {
+      return res.status(404).json({
+        code: "NO_MODEL_EXCEL",
+        error: "Model Excel has not been uploaded for this session yet",
+        hasFallbackImage: Boolean(session.bill_image_path),
+      });
+    }
+
+    const totalSi = Number(session.total_si) || 0;
+    const approvedSi = Number(session.approved_si) || 0;
+    const isValidated = Boolean(session.validated_at) || approvedSi === totalSi;
+    const allowPreview = req.query.preview === "1" && req.user.role !== "agent";
+    if (!isValidated && !allowPreview) {
+      return res.status(409).json({
+        code: "VALIDATION_INCOMPLETE",
+        error: `Validation in progress (${approvedSi}/${totalSi} SIs approved)`,
+        approvedSi,
+        totalSi,
+      });
+    }
+
+    const [siItems, rateConfig] = await Promise.all([
+      db.getSessionSiItems(session.id),
+      db.getEffectiveRateConfig(session.org_id, session.group_code),
+    ]);
+    const flatRows = [];
+    for (const item of siItems) {
+      if (!item.is_approved) continue;
+      for (const r of item.approved_rows || []) {
+        flatRows.push(r);
+      }
+    }
+
+    const report = calculateKlReport(flatRows, session.slot_result || "", rateConfig);
+    res.json({
+      sessionId: session.id,
+      groupCode: session.group_code,
+      date: dateOnlyText(session.session_date),
+      slot: session.slot,
+      totalSi,
+      approvedSi,
+      editedSi: Number(session.edited_si) || 0,
+      isValidated,
+      isPreview: !isValidated,
+      result4d: report.result4d,
+      hasResult: report.hasResult,
+      report,
+      hasFallbackImage: Boolean(session.bill_image_path),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/sessions/:id/validated-excel", resolveUser, denyAgentExcel, async (req, res) => {
+  try {
+    const sessionId = parsePositiveIntId(req.params.id);
+    if (!sessionId) return res.status(400).json({ error: "Invalid session" });
+    const session = await db.getSessionById(sessionId);
+    if (!session || !session.model_excel_path || !fs.existsSync(session.model_excel_path)) {
+      return res.status(404).json({ error: "Model Excel file not found" });
+    }
+    if (!(await assertGroupAccess(req, res, session.group_code))) return;
+
+    const isXlsx = path.extname(session.model_excel_path || "").toLowerCase() === ".xlsx";
+    const outExt = isXlsx ? ".xlsx" : ".xlsm";
+    const outMime = isXlsx ? XLSX_MIME : XLSM_MIME;
+    const sessionDate = dateOnlyText(session.session_date);
+    const outName = `${session.id}_${session.group_code}_${sessionDate}_${session.slot}_VALIDATED${outExt}`
+      .replace(/[^\w.-]+/g, "_");
+
+    if (session.validated_excel_path && fs.existsSync(session.validated_excel_path)) {
+      res.setHeader("Content-Type", outMime);
+      res.setHeader("Content-Disposition", `attachment; filename="${outName}"`);
+      return res.sendFile(path.resolve(session.validated_excel_path));
+    }
+
+    const [siItems, rateConfig] = await Promise.all([
+      db.getSessionSiItems(session.id),
+      db.getEffectiveRateConfig(session.org_id, session.group_code),
+    ]);
+    const flatRows = siItems
+      .filter((it) => it.is_approved)
+      .flatMap((it) => it.approved_rows || []);
+    const report = calculateKlReport(flatRows, session.slot_result || "", rateConfig);
+
+    const srcBuf = fs.readFileSync(session.model_excel_path);
+    const outBuf = await buildValidatedWorkbook(srcBuf, {
+      groupCode: session.group_code,
+      resultRaw: session.slot_result || "",
+      siItems,
+      report,
+    });
+
+    const isValidated =
+      Boolean(session.validated_at) ||
+      (Number(session.approved_si) || 0) === (Number(session.total_si) || 0);
+    if (isValidated) {
+      // Re-check fresh session state before writing cache so concurrent slot-result/rate/SI edits cannot be poisoned
+      const freshSession = await db.getSessionById(session.id);
+      if (
+        freshSession &&
+        freshSession.model_excel_path === session.model_excel_path &&
+        (freshSession.slot_result || "") === (session.slot_result || "")
+      ) {
+        ensureValidatedExcelsDir();
+        const cachePath = path.join(VALIDATED_EXCELS_DIR, `validated_${session.id}${outExt}`);
+        const tmpPath = path.join(
+          VALIDATED_EXCELS_DIR,
+          `validated_${session.id}_${crypto.randomUUID()}${outExt}.tmp`
+        );
+        fs.writeFileSync(tmpPath, outBuf);
+        fs.renameSync(tmpPath, cachePath);
+        await db.setSessionValidatedExcelPath(session.id, cachePath);
+      }
+    }
+
+    res.setHeader("Content-Type", outMime);
+    res.setHeader("Content-Disposition", `attachment; filename="${outName}"`);
+    res.send(outBuf);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/slot-results", resolveUser, async (req, res) => {
+  try {
+    const date = resolveDateParam(req.query.date);
+    if (!date) return res.status(400).json({ error: "Invalid date (YYYY-MM-DD)" });
+    const results = await db.getSlotResultsForDate(req.user.orgId, date);
+    res.json({ date, results });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put("/api/slot-results", resolveUser, requireAdminOrManagerRole, async (req, res) => {
+  try {
+    const date = resolveDateParam(req.body?.date);
+    const slot = safeStr(req.body?.slot).trim().toUpperCase();
+    const result4d = extractResult4D(safeStr(req.body?.result));
+    if (!date) return res.status(400).json({ error: "Invalid date (YYYY-MM-DD)" });
+    if (!slot || slot.length > 20) return res.status(400).json({ error: "Slot is required (e.g. 1PM, 8PM)" });
+    if (!result4d) {
+      return res.status(400).json({ error: "Result must end with 4 digits (e.g. 1997 or 0428)" });
+    }
+    const row = await db.upsertSlotResult(req.user.orgId, date, slot, result4d, actorLabel(req.user));
+    notifyOrg(req.user.orgId);
+    res.json({ success: true, slotResult: row });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete("/api/slot-results", resolveUser, requireAdminOrManagerRole, async (req, res) => {
+  try {
+    const rawDate = req.query.date !== undefined ? req.query.date : req.body?.date;
+    const rawSlot = req.query.slot !== undefined ? req.query.slot : req.body?.slot;
+    const date = resolveDateParam(rawDate, null);
+    const slot = typeof rawSlot === "string" ? rawSlot.trim().toUpperCase() : "";
+    if (!date || !slot) {
+      return res.status(400).json({ error: "date and slot are required" });
+    }
+    await db.deleteSlotResult(req.user.orgId, date, slot);
+    notifyOrg(req.user.orgId);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/reports/kl-summary", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const rawFrom = req.query.from !== undefined ? req.query.from : req.query.date;
+    const fromDate = resolveDateParam(rawFrom);
+    const toDate = req.query.to !== undefined ? resolveDateParam(req.query.to, null) : fromDate;
+    const groupCode = typeof req.query.group === "string" && req.query.group.trim()
+      ? req.query.group.trim().toUpperCase()
+      : null;
+    const slot = typeof req.query.slot === "string" && req.query.slot.trim()
+      ? req.query.slot.trim().toUpperCase()
+      : null;
+    const format = typeof req.query.format === "string" ? req.query.format.trim().toLowerCase() : "json";
+
+    if (!fromDate || !toDate) {
+      return res.status(400).json({ error: "Invalid from/to date (YYYY-MM-DD)" });
+    }
+
+    if (format === "edited-jsonl") {
+      const editedItems = await db.getEditedSiItemsInRange(req.user.orgId, {
+        fromDate,
+        toDate,
+        groupCode,
+        slot,
+      });
+      const jsonl = editedItems
+        .map((it) =>
+          JSON.stringify({
+            instruction: "Extract lottery betting entries (board, no, price, set) as JSON.",
+            session_id: it.session_id,
+            group_code: it.group_code,
+            date: it.session_date,
+            slot: it.slot,
+            si_no: it.si_no,
+            input: it.input_text,
+            raw_rows: it.raw_rows,
+            edited_rows: it.approved_rows || [],
+          })
+        )
+        .join("\n");
+      const fname = `Edited_Output_${fromDate}_to_${toDate}.jsonl`;
+      res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+      res.setHeader("Content-Disposition", `attachment; filename="${fname}"`);
+      return res.send(jsonl ? `${jsonl}\n` : "");
+    }
+
+    const [sessions, rateRows] = await Promise.all([
+      db.getOrgSessionsInRange(req.user.orgId, { fromDate, toDate, groupCode, slot }),
+      db.listRateConfigs(req.user.orgId),
+    ]);
+
+    const defaultRateRow = rateRows.find((r) => r.group_code === null);
+    const orgRateCfg = defaultRateRow
+      ? { rates: defaultRateRow.rates, prizes: defaultRateRow.prizes }
+      : DEFAULT_RATE_CONFIG;
+    const groupRateMap = new Map(
+      rateRows
+        .filter((r) => r.group_code !== null)
+        .map((r) => [r.group_code, { rates: r.rates, prizes: r.prizes }])
+    );
+
+    const modelSessions = sessions.filter((s) => Boolean(s.model_excel_path || s.model_uploaded_at));
+    const approvedBySid = await db.getApprovedRowsBySessionIds(modelSessions.map((s) => s.id));
+
+    const sessionReports = modelSessions.map((s) => {
+      const totalSi = Number(s.total_si) || 0;
+      const approvedSi = Number(s.approved_si) || 0;
+      const isValidated = Boolean(s.validated_at) || approvedSi === totalSi;
+      const cfg = groupRateMap.get(s.group_code) || orgRateCfg;
+      const rows = approvedBySid.get(s.id) || [];
+      const report = calculateKlReport(rows, s.slot_result || "", cfg);
+      return {
+        sessionId: s.id,
+        date: s.date_str || dateOnlyText(s.session_date),
+        slot: s.slot,
+        groupCode: s.group_code,
+        groupName: s.group_code,
+        result4d: report.result4d || s.slot_result || "",
+        totalSi,
+        approvedSi,
+        editedSi: Number(s.edited_si) || 0,
+        status: isValidated ? "validated" : "in_progress",
+        report,
+      };
+    });
+
+    const summary = aggregateKlReports(sessionReports);
+
+    if (format === "xlsx") {
+      const xlsxBuf = buildKlSummaryWorkbook(summary);
+      const fname = `KL_Summary_${fromDate}_to_${toDate}.xlsx`;
+      res.setHeader("Content-Type", XLSX_MIME);
+      res.setHeader("Content-Disposition", `attachment; filename="${fname}"`);
+      return res.send(xlsxBuf);
+    }
+
+    res.json({ from: fromDate, to: toDate, ...summary });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.get("/api/settings/rates", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const rows = await db.listRateConfigs(req.user.orgId);
+    const def = rows.find((r) => r.group_code === null);
+    res.json({
+      defaultConfig: def
+        ? { rates: def.rates, prizes: def.prizes, updated_by: def.updated_by, updated_at: def.updated_at }
+        : DEFAULT_RATE_CONFIG,
+      groupOverrides: rows.filter((r) => r.group_code !== null),
+      ticketKeys: TICKET_KEYS,
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put("/api/settings/rates", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const groupCode = req.body?.groupCode ? String(req.body.groupCode).trim().toUpperCase() : null;
+    if (groupCode && !(await db.groupInOrg(groupCode, req.user.orgId))) {
+      return res.status(404).json({ error: "Group not found in your organization" });
+    }
+    const base = await db.getEffectiveRateConfig(req.user.orgId, groupCode);
+    const nextRates = { ...base.rates };
+    if (req.body?.rates !== undefined) {
+      if (!req.body.rates || typeof req.body.rates !== "object" || Array.isArray(req.body.rates)) {
+        return res.status(400).json({ error: "rates must be an object" });
+      }
+      for (const k of Object.keys(req.body.rates)) {
+        if (!TICKET_KEYS.includes(k)) {
+          return res.status(400).json({ error: `Unknown ticket key '${k}'` });
+        }
+        const v = Number(req.body.rates[k]);
+        if (!Number.isFinite(v) || v < 0) {
+          return res.status(400).json({ error: `Invalid rate for ${k}` });
+        }
+        nextRates[k] = v;
+      }
+    }
+
+    const nextPrizes = {};
+    for (const bandKey of Object.keys(DEFAULT_RATE_CONFIG.prizes)) {
+      nextPrizes[bandKey] = { ...(base.prizes?.[bandKey] || DEFAULT_RATE_CONFIG.prizes[bandKey]) };
+    }
+    if (req.body?.prizes !== undefined) {
+      if (!req.body.prizes || typeof req.body.prizes !== "object" || Array.isArray(req.body.prizes)) {
+        return res.status(400).json({ error: "prizes must be an object" });
+      }
+      for (const bandKey of Object.keys(req.body.prizes)) {
+        const defBand = DEFAULT_RATE_CONFIG.prizes[bandKey];
+        if (!defBand) {
+          return res.status(400).json({ error: `Unknown prize band '${bandKey}'` });
+        }
+        const incoming = req.body.prizes[bandKey];
+        if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) {
+          return res.status(400).json({ error: `Prize band '${bandKey}' must be an object` });
+        }
+        for (const prop of Object.keys(incoming)) {
+          if (!Object.prototype.hasOwnProperty.call(defBand, prop)) {
+            return res.status(400).json({ error: `Unknown property '${prop}' in prize band '${bandKey}'` });
+          }
+          const num = Number(incoming[prop]);
+          if (!Number.isFinite(num) || num < 0) {
+            return res.status(400).json({ error: `Invalid numeric value for ${bandKey}.${prop}` });
+          }
+          nextPrizes[bandKey][prop] = num;
+        }
+        if (
+          nextPrizes[bandKey].minPrice !== undefined &&
+          nextPrizes[bandKey].maxPrice !== undefined &&
+          nextPrizes[bandKey].minPrice > nextPrizes[bandKey].maxPrice
+        ) {
+          return res.status(400).json({ error: `${bandKey}: minPrice cannot exceed maxPrice` });
+        }
+      }
+    }
+
+    const saved = await db.upsertRateConfig(
+      req.user.orgId,
+      groupCode,
+      { rates: nextRates, prizes: nextPrizes },
+      actorLabel(req.user)
+    );
+    notifyOrg(req.user.orgId);
+    res.json({ success: true, config: saved });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.delete("/api/settings/rates/:groupCode", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const code = String(req.params.groupCode || "").trim().toUpperCase();
+    if (!code || !(await db.groupInOrg(code, req.user.orgId))) {
+      return res.status(404).json({ error: "Group not found in your organization" });
+    }
+    await db.deleteGroupRateConfig(req.user.orgId, code);
+    notifyOrg(req.user.orgId);
+    res.json({ success: true });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get("/api/dashboard/groups/:code/stats", resolveUser, async (req, res) => {
   try {
     const code = String(req.params.code || "")
@@ -1359,7 +2155,8 @@ app.get("/api/dashboard/groups/:code/stats", resolveUser, async (req, res) => {
     const group = await db.getGroup(code);
     if (!group) return res.status(404).json({ error: "Group not found" });
     if (!(await assertGroupAccess(req, res, code))) return;
-    const date = req.query.date || today();
+    const date = resolveDateParam(req.query.date);
+    if (!date) return res.status(400).json({ error: "Invalid date (YYYY-MM-DD)" });
     const stats = await db.getGroupStats(code, date);
     res.json({ ...stats, times: group.times || [] });
   } catch (err) {
@@ -1378,8 +2175,9 @@ app.get("/api/dashboard/stats", resolveUser, async (req, res) => {
 
 app.get("/api/dashboard/analytics", resolveUser, async (req, res) => {
   try {
-    const days = Number(req.query.days) || 7;
-    const date = req.query.date || today();
+    const days = Math.min(90, Math.max(1, Number(req.query.days) || 7));
+    const date = resolveDateParam(req.query.date);
+    if (!date) return res.status(400).json({ error: "Invalid date (YYYY-MM-DD)" });
     const scope = scopeOptsForUser(req.user);
     const [byGroup, series, groups, sessions] = await Promise.all([
       db.getMessagesByGroup(date, scope),
@@ -1400,7 +2198,9 @@ app.get("/api/dashboard/analytics", resolveUser, async (req, res) => {
 
 app.get("/api/download/:sessionId", resolveUser, denyAgentExcel, async (req, res) => {
   try {
-    const session = await db.getSessionById(req.params.sessionId);
+    const sid = parsePositiveIntId(req.params.sessionId);
+    if (!sid) return res.status(400).json({ error: "Invalid session id" });
+    const session = await db.getSessionById(sid);
     if (!session || !session.excel_path || !fs.existsSync(session.excel_path)) {
       return res.status(404).json({ error: "File not found" });
     }
@@ -1440,12 +2240,11 @@ app.get("/api/report/group/:code", resolveUser, denyAgentExcel, async (req, res)
     const ws = XLSX.utils.json_to_sheet(data);
     XLSX.utils.book_append_sheet(wb, ws, "Group Report");
 
-    const fileName = `report_group_${group.code}_${today()}.xlsx`;
-    ensureExportsDir();
-    const filePath = path.join(EXPORTS_DIR, fileName);
-    XLSX.writeFile(wb, filePath);
-
-    res.download(filePath, fileName);
+    const fileName = `report_group_${group.code}_${today()}.xlsx`.replace(/[^\w.-]+/g, "_");
+    const buf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
+    res.setHeader("Content-Type", XLSX_MIME);
+    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+    res.send(buf);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1454,7 +2253,8 @@ app.get("/api/report/group/:code", resolveUser, denyAgentExcel, async (req, res)
 // ---------------- REPORT: MASTER DATE REPORT ----------------
 app.get("/api/report/date/:date", resolveUser, denyAgentExcel, async (req, res) => {
   try {
-    const date = req.params.date;
+    const date = resolveDateParam(req.params.date, null);
+    if (!date) return res.status(400).json({ error: "Invalid date (YYYY-MM-DD)" });
     const sessions = await db.getSessionsByDate(date, req.user.orgId);
     const groups = await groupsForUser(req.user);
 
@@ -1501,11 +2301,10 @@ app.get("/api/report/date/:date", resolveUser, denyAgentExcel, async (req, res) 
     XLSX.utils.book_append_sheet(wb, ws, "Master Report");
 
     const fileName = `report_master_${date}.xlsx`;
-    ensureExportsDir();
-    const filePath = path.join(EXPORTS_DIR, fileName);
-    XLSX.writeFile(wb, filePath);
-
-    res.download(filePath, fileName);
+    const buf = XLSX.write(wb, { type: "buffer", bookType: "xlsx" });
+    res.setHeader("Content-Type", XLSX_MIME);
+    res.setHeader("Content-Disposition", `attachment; filename="${fileName}"`);
+    res.send(buf);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1514,9 +2313,24 @@ app.get("/api/report/date/:date", resolveUser, denyAgentExcel, async (req, res) 
 // ---------------- API: RAW SESSIONS (for history tab) ----------------
 app.get("/api/sessions/raw", resolveUser, async (req, res) => {
   try {
-    const date = req.query.date || today();
+    const date = resolveDateParam(req.query.date);
+    if (!date) return res.status(400).json({ error: "Invalid date (YYYY-MM-DD)" });
     const sessions = await sessionsForUser(req.user, date);
-    res.json(sessions);
+    const sanitized = sessions.map(
+      ({ excel_path, bill_image_path, model_excel_path, validated_excel_path, ...rest }) => ({
+        ...rest,
+        session_date: dateOnlyText(rest.session_date),
+        excel_path: Boolean(excel_path),
+        has_excel: Boolean(excel_path),
+        has_bill: Boolean(bill_image_path),
+        has_model_excel: Boolean(model_excel_path || rest.model_uploaded_at),
+        is_validated:
+          Boolean(rest.validated_at) ||
+          (Boolean(model_excel_path || rest.model_uploaded_at) &&
+            (Number(rest.approved_si) || 0) === (Number(rest.total_si) || 0)),
+      })
+    );
+    res.json(sanitized);
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
@@ -1537,6 +2351,10 @@ app.post("/api/settings/reset", resolveUser, requireAdmin, async (req, res) => {
     for (const s of sessionFiles) {
       unlinkQuietly(s.bill_image_path);
       unlinkQuietly(s.excel_path);
+      unlinkQuietly(s.model_excel_path);
+      unlinkQuietly(s.validated_excel_path);
+      unlinkQuietly(path.join(VALIDATED_EXCELS_DIR, `validated_${s.id}.xlsm`));
+      unlinkQuietly(path.join(VALIDATED_EXCELS_DIR, `validated_${s.id}.xlsx`));
     }
 
     await db.resetOrgData(orgId);
@@ -1596,6 +2414,18 @@ app.post("/api/settings/identity", resolveUser, requireAdmin, denyImpersonation,
     if (phoneRaw && (!phone || phone.length < 10)) {
       return res.status(400).json({ error: "Enter a valid phone number, or leave it blank" });
     }
+    if (phone) {
+      if (await db.getAgentByPhoneDigits(phone)) {
+        return res.status(400).json({ error: "Phone number already used by an agent" });
+      }
+      if (await db.getManagerByPhoneDigits(phone)) {
+        return res.status(400).json({ error: "Phone number already used by a manager" });
+      }
+      const otherAdminPhone = await db.getTenantAdminByPhoneDigits(phone);
+      if (otherAdminPhone && otherAdminPhone.id !== req.user.tenantAdminId) {
+        return res.status(400).json({ error: "Phone number already in use" });
+      }
+    }
     await db.updateTenantAdmin(req.user.tenantAdminId, { username, phone });
     res.json({ success: true, username, phone });
   } catch (err) {
@@ -1605,14 +2435,17 @@ app.post("/api/settings/identity", resolveUser, requireAdmin, denyImpersonation,
 
 app.post("/api/settings/password", resolveUser, requireAdmin, denyImpersonation, async (req, res) => {
   try {
-    const { currentPassword, newPassword } = req.body;
+    const { currentPassword, newPassword } = req.body || {};
+    if (typeof currentPassword !== "string" || typeof newPassword !== "string") {
+      return res.status(400).json({ error: "Current password and new password are required" });
+    }
     const admin = await tenantAdminForRequest(req);
 
     if (!admin || !verifyPassword(currentPassword, admin.password_hash)) {
       return res.status(400).json({ error: "Current password is incorrect" });
     }
 
-    if (!newPassword || newPassword.length < 4) {
+    if (newPassword.length < 4 || newPassword.length > 256) {
       return res.status(400).json({ error: "New password must be at least 4 characters" });
     }
 
@@ -1698,13 +2531,14 @@ app.get("/api/agents", resolveUser, async (req, res) => {
 
 app.get("/api/agents/:id", resolveUser, requireAdmin, async (req, res) => {
   try {
-    const id = Number(req.params.id);
-    if (!Number.isFinite(id)) return res.status(400).json({ error: "Invalid agent id" });
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: "Invalid agent id" });
+    const date = resolveDateParam(req.query.date);
+    if (!date) return res.status(400).json({ error: "Invalid date (YYYY-MM-DD)" });
     const agent = await db.getAgentById(id);
     if (!agent || agent.org_id !== req.user.orgId) {
       return res.status(404).json({ error: "Agent not found" });
     }
-    const date = req.query.date || today();
     const groups = await db.getGroupsForAgent(id);
     const summary = await db.getDashboardStatsForAgent(id, date);
     const groupDetails = [];
@@ -1728,9 +2562,9 @@ app.get("/api/agents/:id", resolveUser, requireAdmin, async (req, res) => {
 app.post("/api/agents", resolveUser, requireAdmin, async (req, res) => {
   try {
     const { phone, password, username } = req.body || {};
-    const digits = canonicalPhone(phone) || normalizePhoneDigits(phone);
+    const digits = canonicalPhone(safeStr(phone)) || normalizePhoneDigits(safeStr(phone));
     const user = normalizeUsername(username);
-    if (!digits || !password || password.length < 4) {
+    if (!digits || typeof password !== "string" || password.length < 4 || password.length > 256) {
       return res.status(400).json({ error: "Phone and password (min 4 chars) required" });
     }
     if (!user) {
@@ -1741,6 +2575,9 @@ app.post("/api/agents", resolveUser, requireAdmin, async (req, res) => {
     }
     if (await db.getTenantAdminByUsername(user)) {
       return res.status(400).json({ error: "Username already used by admin" });
+    }
+    if (await db.getTenantAdminByPhoneDigits(digits)) {
+      return res.status(400).json({ error: "Phone already used by admin" });
     }
     const existing = await db.getAgentByPhoneDigits(digits);
     if (existing) {
@@ -1771,7 +2608,9 @@ app.post("/api/agents", resolveUser, requireAdmin, async (req, res) => {
 
 app.delete("/api/agents/:id", resolveUser, requireAdmin, async (req, res) => {
   try {
-    const agent = await db.getAgentById(Number(req.params.id));
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: "Invalid agent id" });
+    const agent = await db.getAgentById(id);
     if (!agent || agent.org_id !== req.user.orgId) {
       return res.status(404).json({ error: "Agent not found" });
     }
@@ -1786,10 +2625,11 @@ app.delete("/api/agents/:id", resolveUser, requireAdmin, async (req, res) => {
 app.post("/api/agents/:id/reset-password", resolveUser, requireAdmin, async (req, res) => {
   try {
     const { newPassword } = req.body || {};
-    if (!newPassword || newPassword.length < 4) {
+    if (typeof newPassword !== "string" || newPassword.length < 4 || newPassword.length > 256) {
       return res.status(400).json({ error: "New password must be at least 4 characters" });
     }
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: "Invalid agent id" });
     const agent = await db.getAgentById(id);
     if (!agent || agent.org_id !== req.user.orgId) {
       return res.status(404).json({ error: "Agent not found" });
@@ -1805,7 +2645,13 @@ app.post("/api/agents/:id/reset-password", resolveUser, requireAdmin, async (req
 app.post("/api/agent/change-password", resolveUser, requireAgent, async (req, res) => {
   try {
     const { currentPassword, newPassword } = req.body || {};
-    if (!currentPassword || !newPassword || newPassword.length < 4) {
+    if (
+      typeof currentPassword !== "string" ||
+      typeof newPassword !== "string" ||
+      !currentPassword ||
+      newPassword.length < 4 ||
+      newPassword.length > 256
+    ) {
       return res.status(400).json({ error: "Invalid input" });
     }
     const full = await db.getAgentWithHash(req.user.agentId);
@@ -1834,13 +2680,14 @@ app.get("/api/managers", resolveUser, requireAdmin, async (req, res) => {
 
 app.get("/api/managers/:id", resolveUser, requireAdmin, async (req, res) => {
   try {
-    const id = Number(req.params.id);
-    if (!Number.isFinite(id)) return res.status(400).json({ error: "Invalid manager id" });
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: "Invalid manager id" });
+    const date = resolveDateParam(req.query.date);
+    if (!date) return res.status(400).json({ error: "Invalid date (YYYY-MM-DD)" });
     const manager = await db.getManagerById(id);
     if (!manager || manager.org_id !== req.user.orgId) {
       return res.status(404).json({ error: "Manager not found" });
     }
-    const date = req.query.date || today();
     const groups = await db.getGroupsForManager(id);
     const summary = await db.getDashboardStatsForManager(id, date);
     const groupDetails = [];
@@ -1864,9 +2711,9 @@ app.get("/api/managers/:id", resolveUser, requireAdmin, async (req, res) => {
 app.post("/api/managers", resolveUser, requireAdmin, async (req, res) => {
   try {
     const { phone, password, username } = req.body || {};
-    const digits = canonicalPhone(phone) || normalizePhoneDigits(phone);
+    const digits = canonicalPhone(safeStr(phone)) || normalizePhoneDigits(safeStr(phone));
     const user = normalizeUsername(username);
-    if (!digits || !password || password.length < 4) {
+    if (!digits || typeof password !== "string" || password.length < 4 || password.length > 256) {
       return res.status(400).json({ error: "Phone and password (min 4 chars) required" });
     }
     if (!user) {
@@ -1877,6 +2724,9 @@ app.post("/api/managers", resolveUser, requireAdmin, async (req, res) => {
     }
     if (await db.getTenantAdminByUsername(user)) {
       return res.status(400).json({ error: "Username already used by admin" });
+    }
+    if (await db.getTenantAdminByPhoneDigits(digits)) {
+      return res.status(400).json({ error: "Phone already used by admin" });
     }
     if (await db.getAgentByUsername(user)) {
       return res.status(400).json({ error: "Username already used by an agent" });
@@ -1907,7 +2757,9 @@ app.post("/api/managers", resolveUser, requireAdmin, async (req, res) => {
 
 app.delete("/api/managers/:id", resolveUser, requireAdmin, async (req, res) => {
   try {
-    const manager = await db.getManagerById(Number(req.params.id));
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: "Invalid manager id" });
+    const manager = await db.getManagerById(id);
     if (!manager || manager.org_id !== req.user.orgId) {
       return res.status(404).json({ error: "Manager not found" });
     }
@@ -1922,10 +2774,11 @@ app.delete("/api/managers/:id", resolveUser, requireAdmin, async (req, res) => {
 app.post("/api/managers/:id/reset-password", resolveUser, requireAdmin, async (req, res) => {
   try {
     const { newPassword } = req.body || {};
-    if (!newPassword || newPassword.length < 4) {
+    if (typeof newPassword !== "string" || newPassword.length < 4 || newPassword.length > 256) {
       return res.status(400).json({ error: "New password must be at least 4 characters" });
     }
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: "Invalid manager id" });
     const manager = await db.getManagerById(id);
     if (!manager || manager.org_id !== req.user.orgId) {
       return res.status(404).json({ error: "Manager not found" });
@@ -1941,7 +2794,13 @@ app.post("/api/managers/:id/reset-password", resolveUser, requireAdmin, async (r
 app.post("/api/manager/change-password", resolveUser, requireManager, async (req, res) => {
   try {
     const { currentPassword, newPassword } = req.body || {};
-    if (!currentPassword || !newPassword || newPassword.length < 4) {
+    if (
+      typeof currentPassword !== "string" ||
+      typeof newPassword !== "string" ||
+      !currentPassword ||
+      newPassword.length < 4 ||
+      newPassword.length > 256
+    ) {
       return res.status(400).json({ error: "Invalid input" });
     }
     const full = await db.getManagerWithHash(req.user.managerId);
@@ -2141,7 +3000,8 @@ app.post("/api/superadmin/orgs", requireSuperAdmin, async (req, res) => {
 
 app.patch("/api/superadmin/orgs/:id", requireSuperAdmin, async (req, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: "Invalid organization id" });
     const org = await db.getOrganization(id);
     if (!org) return res.status(404).json({ error: "Organization not found" });
     const patch = {};
@@ -2182,7 +3042,8 @@ app.patch("/api/superadmin/orgs/:id", requireSuperAdmin, async (req, res) => {
 
 app.delete("/api/superadmin/orgs/:id", requireSuperAdmin, async (req, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: "Invalid organization id" });
     if (id === db.DEFAULT_ORG_ID) {
       return res.status(400).json({ error: "The default organization cannot be deleted" });
     }
@@ -2191,6 +3052,10 @@ app.delete("/api/superadmin/orgs/:id", requireSuperAdmin, async (req, res) => {
     for (const s of await db.getOrgSessionFiles(id)) {
       unlinkQuietly(s.bill_image_path);
       unlinkQuietly(s.excel_path);
+      unlinkQuietly(s.model_excel_path);
+      unlinkQuietly(s.validated_excel_path);
+      unlinkQuietly(path.join(VALIDATED_EXCELS_DIR, `validated_${s.id}.xlsm`));
+      unlinkQuietly(path.join(VALIDATED_EXCELS_DIR, `validated_${s.id}.xlsx`));
     }
     await db.deleteOrganization(id);
     groupOrgCache.clear();
@@ -2203,7 +3068,8 @@ app.delete("/api/superadmin/orgs/:id", requireSuperAdmin, async (req, res) => {
 
 app.post("/api/superadmin/orgs/:id/impersonate", requireSuperAdmin, async (req, res) => {
   try {
-    const id = Number(req.params.id);
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: "Invalid organization id" });
     const org = await db.getOrganization(id);
     if (!org) return res.status(404).json({ error: "Organization not found" });
     const token = createSessionToken();
@@ -2241,9 +3107,11 @@ app.post("/api/superadmin/plans", requireSuperAdmin, async (req, res) => {
 
 app.put("/api/superadmin/plans/:id", requireSuperAdmin, async (req, res) => {
   try {
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: "Invalid plan id" });
     const data = planPayload(req.body);
     if (data.name === "") return res.status(400).json({ error: "Plan name is required" });
-    const plan = await db.updatePlan(Number(req.params.id), data);
+    const plan = await db.updatePlan(id, data);
     if (!plan) return res.status(404).json({ error: "Plan not found" });
     res.json({ success: true, plan });
   } catch (err) {
@@ -2253,7 +3121,9 @@ app.put("/api/superadmin/plans/:id", requireSuperAdmin, async (req, res) => {
 
 app.delete("/api/superadmin/plans/:id", requireSuperAdmin, async (req, res) => {
   try {
-    await db.deletePlan(Number(req.params.id));
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: "Invalid plan id" });
+    await db.deletePlan(id);
     res.json({ success: true });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2307,6 +3177,18 @@ if (process.env.WHATSAPP_STUB === "1") {
     res.json({ success: Boolean(ended) });
   });
 }
+
+// Global JSON error handler (prevents HTML stack traces on malformed JSON or oversized bodies)
+app.use((err, _req, res, _next) => {
+  if (err?.type === "entity.parse.failed" || err instanceof SyntaxError) {
+    return res.status(400).json({ error: "Invalid JSON payload" });
+  }
+  if (err?.type === "entity.too.large") {
+    return res.status(413).json({ error: "Payload too large" });
+  }
+  console.error("Unhandled Express error:", err?.message || err);
+  res.status(500).json({ error: "Internal server error" });
+});
 
 // ---------------- SOCKET.IO ----------------
 io.use(async (socket, next) => {

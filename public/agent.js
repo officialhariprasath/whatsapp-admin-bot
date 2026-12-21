@@ -10,7 +10,18 @@ function escapeHtml(s) {
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function getTodayIndiaIso() {
+  if (typeof todayIndiaIso === "function") return todayIndiaIso();
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
 }
 
 function showToast(message, type = "success") {
@@ -131,19 +142,39 @@ async function loadDashboard() {
                 (o) =>
                   `<div class="agent-other-session">${escapeHtml(o.slot || "—")} · ${escapeHtml(
                     o.status || "idle"
-                  )} · ${escapeHtml(o.message_count || 0)} msgs</div>`
+                  )} · ${escapeHtml(o.message_count || 0)} msgs ${
+                    typeof renderSessionBillingActionsHtml === "function"
+                      ? renderSessionBillingActionsHtml(o, { role: "agent" })
+                      : ""
+                  }</div>`
               )
               .join("")}</details>`
+          : "";
+      const billActions =
+        typeof renderSessionBillingActionsHtml === "function"
+          ? renderSessionBillingActionsHtml(r, { role: "agent" })
           : "";
       return `<tr>
         <td>${escapeHtml(r.group_code)}${extra}</td>
         <td>${escapeHtml(r.status || "idle")}</td>
         <td>${escapeHtml(r.slot || "—")}</td>
         <td>${escapeHtml(r.message_count || 0)}</td>
-        <td><button class="btn btn-secondary btn-sm" onclick="openGroupStats('${escapeHtml(r.group_code)}')">Stats</button></td>
+        <td>
+          <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
+            <button class="btn btn-secondary btn-sm" data-agt-stats="${escapeHtml(r.group_code)}">Stats</button>
+            ${billActions}
+          </div>
+        </td>
       </tr>`;
     })
     .join("");
+  if (!tbody._agtStatsDelegated) {
+    tbody._agtStatsDelegated = true;
+    tbody.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-agt-stats]");
+      if (b) openGroupStats(b.getAttribute("data-agt-stats") || "");
+    });
+  }
 }
 
 async function loadGroups() {
@@ -164,10 +195,17 @@ async function loadGroups() {
       <td>${escapeHtml((g.times || []).join(", ") || "—")}</td>
       <td>${escapeHtml(stats.totalSessions ?? 0)}</td>
       <td>${escapeHtml(stats.totalMessages ?? 0)}</td>
-      <td><button class="btn btn-secondary btn-sm" onclick="openGroupStats('${escapeHtml(g.code)}')">View stats</button></td>
+      <td><button class="btn btn-secondary btn-sm" data-agt-stats="${escapeHtml(g.code)}">View stats</button></td>
     </tr>`);
   }
   tbody.innerHTML = html.join("");
+  if (!tbody._agtStatsDelegated) {
+    tbody._agtStatsDelegated = true;
+    tbody.addEventListener("click", (e) => {
+      const b = e.target.closest("[data-agt-stats]");
+      if (b) openGroupStats(b.getAttribute("data-agt-stats") || "");
+    });
+  }
 }
 
 async function loadGroupStats() {
@@ -220,21 +258,46 @@ async function loadSessions() {
     return;
   }
   tbody.innerHTML = rows
-    .map(
-      (s) => `<tr>
+    .map((s) => {
+      const billBtns =
+        typeof renderSessionBillingActionsHtml === "function"
+          ? renderSessionBillingActionsHtml(s, { role: "agent" })
+          : "";
+      const fallback =
+        s.status === "excel_ready" || s.excel_path
+          ? `<span class="badge badge-excel_ready">Excel ready</span>`
+          : "—";
+      return `<tr>
         <td>${s.id}</td>
         <td>${escapeHtml(s.group_code)}</td>
         <td>${escapeHtml(s.slot)}</td>
         <td>${escapeHtml(s.status)}</td>
         <td>${escapeHtml(s.message_count || 0)}</td>
-        <td>${
-          s.status === "excel_ready" || s.excel_path
-            ? `<span class="badge badge-excel_ready">Excel ready</span>`
-            : "—"
-        }</td>
-      </tr>`
-    )
+        <td>${billBtns || fallback}</td>
+      </tr>`;
+    })
     .join("");
+}
+
+function openAgentBillPreview(sessionId) {
+  const token = localStorage.getItem("authToken") || "";
+  const img = document.getElementById("billPreviewImg");
+  const modal = document.getElementById("billPreviewModal");
+  if (!img || !modal) return;
+  img.src = `/api/sessions/${sessionId}/bill/view?token=${encodeURIComponent(token)}`;
+  modal.classList.add("show");
+}
+
+function closeAgentBillPreview() {
+  const modal = document.getElementById("billPreviewModal");
+  const img = document.getElementById("billPreviewImg");
+  if (modal) modal.classList.remove("show");
+  if (img) img.removeAttribute("src");
+}
+
+function downloadAgentLegacyBill(sessionId) {
+  const token = localStorage.getItem("authToken") || "";
+  window.open(`/api/sessions/${sessionId}/bill/file?token=${encodeURIComponent(token)}`, "_blank");
 }
 
 async function changeAgentPassword() {
@@ -275,7 +338,15 @@ connectLiveUpdates(refreshVisibleView);
 document.addEventListener("DOMContentLoaded", async () => {
   const ok = await ensureAgent();
   if (!ok) return;
-  const today = new Date().toISOString().split("T")[0];
+  if (typeof bindBillingActionDelegation === "function") {
+    bindBillingActionDelegation({
+      showToast,
+      onRefresh: refreshVisibleView,
+      onLegacyBillView: openAgentBillPreview,
+      onLegacyBillDownload: downloadAgentLegacyBill,
+    });
+  }
+  const today = getTodayIndiaIso();
   document.getElementById("statsDate").value = today;
   document.getElementById("sessionDate").value = today;
   setPageChrome("dashboard");

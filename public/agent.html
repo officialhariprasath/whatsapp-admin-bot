@@ -176,9 +176,22 @@
       </section>
     </main>
   </div>
+  <div class="modal" id="billPreviewModal" aria-hidden="true" onclick="if(event.target===this)closeAgentBillPreview()">
+    <div class="modal-content modal-content--bill" onclick="event.stopPropagation()">
+      <div class="modal-header">
+        <h3>Final bill</h3>
+        <button type="button" class="close-btn" onclick="closeAgentBillPreview()" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body modal-body--bill">
+        <img id="billPreviewImg" alt="Bill preview">
+      </div>
+    </div>
+  </div>
   <div id="toast" class="toast"></div>
   <script src="https://cdn.socket.io/4.8.1/socket.io.min.js"></script>
   <script src="/live-updates.js"></script>
+  <script src="/final-bill.js"></script>
+  <script src="/validation-modal.js"></script>
   <script src="/agent.js"></script>
 </body>
 </html>

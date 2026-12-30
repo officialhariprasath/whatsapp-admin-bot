@@ -240,15 +240,83 @@
     return canvas;
   }
 
+  function billPngName(billData) {
+    const safeGroup = String(billData.groupCode || "Group").replace(/[^\w.-]+/g, "_");
+    return `Final_Bill_${safeGroup}_${billData.date || ""}_${billData.slot || ""}.png`;
+  }
+
+  function canShareFiles(files) {
+    try {
+      return typeof navigator.share === "function" && typeof navigator.canShare === "function" && navigator.canShare({ files });
+    } catch {
+      return false;
+    }
+  }
+
+  let shareRun = 0;
+
+  // The image is built when the bill opens, because iOS only opens the share sheet
+  // when navigator.share is called directly from the tap.
+  function setupShareButton(modal, billData) {
+    const run = ++shareRun;
+    const btn = modal.querySelector("#inAppFinalBillShareBtn");
+    const dlBtn = modal.querySelector("#inAppFinalBillPngBtn");
+    const note = modal.querySelector("#inAppFinalBillShareNote");
+    const name = billPngName(billData).replace(/[^\w.-]+/g, "_");
+    const setNote = (text) => {
+      note.textContent = text;
+      note.hidden = !text;
+    };
+    const setAvailable = (on) => {
+      btn.hidden = !on;
+      dlBtn.classList.toggle("btn-primary", !on);
+      dlBtn.classList.toggle("btn-outline", on);
+    };
+    const failed = () => {
+      if (run === shareRun) setNote("Could not share the bill. Please download it and send the image.");
+    };
+
+    setNote("");
+    btn.onclick = null;
+    btn.disabled = true;
+    const supported = typeof File === "function" && canShareFiles([new File([""], name, { type: "image/png" })]);
+    setAvailable(supported);
+    if (!supported) return;
+
+    try {
+      drawKlBillCanvas(billData).toBlob((blob) => {
+        if (run !== shareRun) return;
+        const files = blob ? [new File([blob], name, { type: "image/png" })] : [];
+        if (!blob || !canShareFiles(files)) return setAvailable(false);
+        let sharing = false;
+        btn.onclick = async () => {
+          if (sharing) return;
+          sharing = true;
+          setNote("");
+          try {
+            // Only the file: some apps drop the image when text is sent with it.
+            await navigator.share({ files });
+          } catch (err) {
+            if (err?.name !== "AbortError") failed();
+          } finally {
+            sharing = false;
+          }
+        };
+        btn.disabled = false;
+      }, "image/png");
+    } catch {
+      setAvailable(false);
+    }
+  }
+
   function downloadKlBillPng(billData) {
     const canvas = drawKlBillCanvas(billData);
     canvas.toBlob((blob) => {
       if (!blob) return;
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
-      const safeGroup = String(billData.groupCode || "Group").replace(/[^\w.-]+/g, "_");
       a.href = url;
-      a.download = `Final_Bill_${safeGroup}_${billData.date || ""}_${billData.slot || ""}.png`;
+      a.download = billPngName(billData);
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -273,6 +341,7 @@
         </div>
         <div class="modal-body" id="inAppFinalBillBody"></div>
         <div class="modal-footer kl-bill-modal-footer">
+          <p class="kl-bill-share-note" id="inAppFinalBillShareNote" role="status" hidden></p>
           <div id="inAppFinalBillLeftActions"></div>
           <div class="kl-bill-right-actions">
             <button type="button" class="btn btn-outline btn-sm" id="inAppFinalBillPrintBtn">
@@ -280,6 +349,9 @@
             </button>
             <button type="button" class="btn btn-primary btn-sm" id="inAppFinalBillPngBtn">
               <i class="fa-solid fa-download"></i> Download Bill PNG
+            </button>
+            <button type="button" class="btn btn-primary btn-sm" id="inAppFinalBillShareBtn" hidden>
+              <i class="fa-solid fa-share-nodes"></i> Share
             </button>
           </div>
         </div>
@@ -334,6 +406,7 @@
 
       modal.querySelector("#inAppFinalBillPngBtn").onclick = () => downloadKlBillPng(data);
       modal.querySelector("#inAppFinalBillPrintBtn").onclick = () => window.print();
+      setupShareButton(modal, data);
       modal.classList.add("show");
     } catch (err) {
       if (showToast) showToast(err.message || "Could not load Final Bill", "error");

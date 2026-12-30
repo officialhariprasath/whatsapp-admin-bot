@@ -82,6 +82,19 @@ describe("group page end to end", { skip: !BROWSER || typeof WebSocket === "unde
   }
   const overrides = async () => (await api(`/api/groups/${G}/rates`, adm)).overrides;
   const bill = () => api(`/api/sessions/${sid}/final-bill`, adm);
+  const stubShare = () => js(`Object.defineProperty(navigator, "canShare", { value: () => true, configurable: true });
+    Object.defineProperty(navigator, "share", { value: async (d) => { window.__shared = d.files[0].name; }, configurable: true }); true`);
+  const shareBill = async () => {
+    await until(`!!__t.vis("#inAppFinalBillShareBtn:not(:disabled)")`);
+    await click("#inAppFinalBillShareBtn");
+    assert.equal(await js("window.__shared"), `Final_Bill_${G}_${date}_8PM.png`);
+    await click("#inAppFinalBillClose");
+  };
+  const shareFromPortal = async () => {
+    await stubShare();
+    await js(`openFinalBillModal(${sid})`);
+    await shareBill();
+  };
   const save = async () => { await click("[data-rates-save]"); await until(`!!__t.vis("[data-rates-edit]")`); };
 
   before(async () => {
@@ -217,9 +230,10 @@ describe("group page end to end", { skip: !BROWSER || typeof WebSocket === "unde
     await viewport(1440, 900);
     assert.ok(await shown("#groupPageEdit") && await shown("#groupPageDelete"));
     assert.ok(!(await shown("#groupPageRates")));
+    await stubShare();
     await click('#groupSlotCards [data-bill-action="final-bill"]');
     await until(`document.getElementById("inAppFinalBillModal")?.classList.contains("show")`);
-    await js(`document.getElementById("inAppFinalBillModal").classList.remove("show")`);
+    await shareBill();
   });
 
   // Feeds the page four slots built from the real session, so every state can be measured.
@@ -440,6 +454,7 @@ describe("group page end to end", { skip: !BROWSER || typeof WebSocket === "unde
 
   it("managers see edit and rates inside the group only when allowed", async () => {
     await go("/manager.html", mgr, "manager");
+    await shareFromPortal();
     await nav("groups");
     await until(`!!__t.vis("#managerGroupsTable [data-mgr-report]")`);
     assert.equal(await js(`document.querySelectorAll("#managerGroupsTable td.actions button").length`), 1);
@@ -468,6 +483,7 @@ describe("group page end to end", { skip: !BROWSER || typeof WebSocket === "unde
 
   it("agents reach rates inside the group only when allowed", async () => {
     await go("/agent.html", agt, "agent");
+    await shareFromPortal();
     await nav("groups");
     await until(`!!__t.vis("#groupsTable [data-agt-stats]")`);
     assert.ok(!(await shown("[data-agt-open]")));

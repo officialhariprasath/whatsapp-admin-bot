@@ -2957,7 +2957,22 @@ body:has(.kl-val-overlay.show) { overflow: hidden; }
   gap: 10px;
 }
 
-.kl-bill-right-actions { display: flex; gap: 8px; margin-left: auto; }
+.kl-bill-right-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; margin-left: auto; }
+.kl-bill-right-actions [hidden], .kl-bill-share-note[hidden] { display: none !important; }
+.kl-bill-share-note { flex-basis: 100%; margin: 0; color: var(--danger); font-size: 0.85rem; font-weight: 600; }
+#inAppFinalBillLeftActions:empty { display: none; }
+/* Keep the actions in view while the bill scrolls */
+@media screen {
+  .kl-bill-modal-card { display: flex; flex-direction: column; max-height: 92dvh; overflow: hidden; }
+  .kl-bill-modal-card > .modal-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; }
+  .kl-bill-modal-card > .modal-body > *, .kl-bill-modal-card > :not(.modal-body) { flex-shrink: 0; }
+}
+@media (max-width: 480px) {
+  .kl-bill-modal-footer { padding: 10px 12px; gap: 8px; }
+  .kl-bill-right-actions { width: 100%; }
+  .kl-bill-right-actions .btn { flex: 1 1 auto; min-height: 40px; padding-left: 10px; padding-right: 10px; white-space: nowrap; }
+  #inAppFinalBillShareBtn { order: -1; flex-basis: 100%; }
+}
 
 .kl-bill-card {
   border: 1.5px solid var(--border);

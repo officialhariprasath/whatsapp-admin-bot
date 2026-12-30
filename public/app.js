@@ -213,72 +213,11 @@ function switchSettingsPanel(panel, btn) {
   if (panel === "roles") loadPermissionsSettings();
   if (panel === "rates" && userRole === "admin") loadRatesSettings();
   if (panel === "plan") {
-    loadPlanUsage();
     if (userRole === "admin") {
       bindParseflowUi();
       loadParseflowSummary().catch(() => {});
     }
   }
-}
-
-async function warnIfNearPlanLimit() {
-  try {
-    const res = await fetch("/api/org/plan", { headers: getAuthHeaders() });
-    if (!res.ok) return;
-    const data = await res.json();
-    if (data.over_limit) showToast("Monthly message limit exceeded. See Settings → Plan & usage.", "error");
-    else if (data.near_limit) showToast("Over 80% of this month’s messages used.", "error");
-  } catch {}
-}
-
-async function loadPlanUsage() {
-  const body = document.getElementById("planUsageBody");
-  if (!body || userRole !== "admin") return;
-  const res = await fetch("/api/org/plan", { headers: getAuthHeaders() });
-  if (!res.ok) {
-    body.innerHTML = '<p class="empty">Could not load plan details.</p>';
-    return;
-  }
-  const data = await res.json();
-  const fmt = (n) => Number(n || 0).toLocaleString("en-IN");
-  const plan = data.plan;
-  const used = data.usage.messages_month;
-  const limit = plan?.message_limit ?? null;
-  const pct = limit ? Math.min(100, Math.round((used / Math.max(limit, 1)) * 100)) : 0;
-  const level = data.over_limit ? "over" : data.near_limit ? "near" : "ok";
-  let price = "";
-  if (plan) {
-    try {
-      price = new Intl.NumberFormat("en-IN", {
-        style: "currency",
-        currency: plan.currency || "INR",
-        maximumFractionDigits: 0,
-      }).format(plan.price_monthly);
-    } catch {
-      price = `${plan.currency} ${plan.price_monthly}`;
-    }
-  }
-  body.innerHTML = `
-    <div class="plan-summary">
-      <div class="plan-summary-head">
-        <h4>${plan ? escapeHtml(plan.name) : "No plan assigned"}</h4>
-        <span class="page-greeting">${plan ? `${price} / month` : "Unlimited usage"}</span>
-      </div>
-      <p>Messages this month: <strong>${fmt(used)}</strong>${limit != null ? ` of ${fmt(limit)}` : ""}</p>
-      ${
-        limit != null
-          ? `<div class="sa-usage sa-usage--${level}"><span class="sa-usage-bar"><span style="width:${pct}%"></span></span><span class="sa-usage-pct">${pct}%</span></div>`
-          : ""
-      }
-      ${
-        data.over_limit
-          ? '<p class="plan-warning is-over">You are over this month’s message limit. Contact support to upgrade.</p>'
-          : data.near_limit
-            ? '<p class="plan-warning">You have used over 80% of this month’s messages.</p>'
-            : ""
-      }
-      <p class="agents-settings-help">Groups: ${fmt(data.usage.groups)}${plan?.max_groups != null ? ` of ${fmt(plan.max_groups)}` : ""} · Agents: ${fmt(data.usage.agents)}${plan?.max_agents != null ? ` of ${fmt(plan.max_agents)}` : ""} · Managers: ${fmt(data.usage.managers)}</p>
-    </div>`;
 }
 
 function refreshApp() {
@@ -387,7 +326,10 @@ async function refreshVisibleView() {
   await Promise.all(jobs);
 }
 
-connectLiveUpdates(refreshVisibleView);
+connectLiveUpdates(() => {
+  if (typeof refreshCreditAlerts === "function") refreshCreditAlerts();
+  return refreshVisibleView();
+});
 
 document.addEventListener("DOMContentLoaded", async () => {
   checkAuth();
@@ -411,10 +353,10 @@ document.addEventListener("DOMContentLoaded", async () => {
     });
   }
   if (userRole === "admin") {
+    if (typeof startCreditAlerts === "function") startCreditAlerts();
     await loadAgents();
     await loadManagers();
     if (!isImpersonating) await loadAdminIdentity();
-    warnIfNearPlanLimit();
   }
   await loadDashboard();
   if (userRole === "admin") await loadGroupsPage();

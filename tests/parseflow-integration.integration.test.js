@@ -138,6 +138,7 @@ describe("ParseFlow credits & plans inside BillMaster", () => {
   });
 
   it("connecting a valid key shows remaining credits; the key itself is never returned", async () => {
+    await api("/api/settings/parseflow/alerts", J(admA, "PUT", { limits: [100] }));
     const put = await api("/api/settings/parseflow", J(admA, "PUT", { apiKey: KEY_OK }));
     assert.equal(put.res.status, 200, put.text);
     assert.equal(put.body.connected, true);

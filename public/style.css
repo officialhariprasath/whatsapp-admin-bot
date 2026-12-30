@@ -2300,6 +2300,37 @@ html[data-theme="dark"] .pf-plan-badge { color: #5eead4; }
 .pf-plan-tax { color: var(--text-muted); font-size: 0.8rem; margin-left: 4px; }
 .pf-plan-meta, .pf-plan-desc { color: var(--text-muted); font-size: 0.85rem; margin: 0; }
 .pf-plan-features { margin: 0; padding-left: 18px; font-size: 0.85rem; display: grid; gap: 2px; }
+.pf-plan .btn { justify-content: center; margin-top: 4px; }
+.pf-limits { list-style: none; margin: 12px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.pf-limit { display: inline-flex; align-items: center; gap: 4px; padding: 2px 2px 2px 14px; border: 1px solid var(--border); border-radius: 999px; background: var(--bg); font-weight: 600; }
+.pf-limit button { width: 36px; height: 36px; border: 0; border-radius: 50%; background: none; color: var(--text-muted); cursor: pointer; }
+.pf-limit button:hover { color: var(--danger); }
+.pf-limits-empty { margin: 12px 0 0; color: var(--text-muted); }
+#settings-panel-plan .pf-connect-form { flex-direction: row; align-items: center; }
+#settings-panel-plan .pf-connect-form input { flex: 1 1 160px; width: auto; }
+#settings-panel-plan a.btn, a.btn[data-credit-external] { text-decoration: none; }
+#creditLimitsBody .pf-connect-form { max-width: 420px; margin-bottom: 0; }
+#creditLimitError:empty { display: none; }
+#creditLimitError { margin: 8px 0 0; }
+[data-tone="warning"].credit-banner, #creditAlertModal[data-tone="warning"] { --credit-tone: var(--warning); }
+[data-tone="danger"].credit-banner, #creditAlertModal[data-tone="danger"] { --credit-tone: var(--danger); }
+.credit-banner { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 16px; padding: 12px 16px; border: 1px solid color-mix(in srgb, var(--credit-tone) 45%, transparent); border-radius: var(--radius); background: color-mix(in srgb, var(--credit-tone) 10%, var(--card)); color: var(--text); }
+.credit-banner[hidden] { display: none; }
+.credit-banner > i { color: var(--credit-tone); }
+.credit-banner p { flex: 1 1 240px; margin: 0; font-size: 0.9rem; line-height: 1.45; }
+#creditAlertModal { z-index: 400; }
+.credit-modal { padding: 24px; text-align: center; }
+.credit-modal-icon { width: 52px; height: 52px; margin: 0 auto 14px; border-radius: 50%; display: grid; place-items: center; font-size: 1.3rem; color: var(--credit-tone); background: color-mix(in srgb, var(--credit-tone) 14%, transparent); }
+.credit-modal h3 { margin: 0 0 8px; font-size: 1.15rem; }
+.credit-modal p { margin: 0 0 20px; color: var(--text-muted); line-height: 1.5; }
+.credit-modal-actions { display: grid; gap: 8px; }
+.credit-modal-actions .btn { justify-content: center; min-height: 44px; }
+@media (max-width: 600px) {
+  .credit-banner { display: grid; grid-template-columns: auto 1fr; align-items: start; gap: 10px; }
+  .credit-banner > i { margin-top: 3px; }
+  .credit-banner .btn { grid-column: 2; justify-self: start; }
+}
+@media print { .credit-banner, #creditAlertModal { display: none !important; } }
 
 /* ---------- Public pricing ---------- */
 .pricing-body {

@@ -98,6 +98,7 @@
       </div>
 
       <!-- Full in-app page: /group/CODE -->
+      <div id="creditBanner" class="credit-banner" role="status" hidden></div>
       <div id="page-group-slots" class="app-subpage" hidden>
         <div class="group-page-bar">
           <nav class="group-page-tabs" id="groupPageTabs" aria-label="Group sections">
@@ -694,7 +695,7 @@
           <button type="button" class="settings-subnav-btn active" data-settings-panel="account" onclick="switchSettingsPanel('account', this)">Account</button>
           <button type="button" class="settings-subnav-btn js-admin-only" data-settings-panel="roles" onclick="switchSettingsPanel('roles', this)">Roles &amp; permissions</button>
           <button type="button" class="settings-subnav-btn js-admin-only" data-settings-panel="rates" onclick="switchSettingsPanel('rates', this)">Rates &amp; prizes</button>
-          <button type="button" class="settings-subnav-btn js-admin-only" data-settings-panel="plan" onclick="switchSettingsPanel('plan', this)">Plan &amp; usage</button>
+          <button type="button" class="settings-subnav-btn js-admin-only" data-settings-panel="plan" onclick="switchSettingsPanel('plan', this)">Credits &amp; usage</button>
           <button type="button" class="settings-subnav-btn" data-settings-panel="app" onclick="switchSettingsPanel('app', this)">App</button>
           <button type="button" class="settings-subnav-btn js-admin-only" data-settings-panel="danger" onclick="switchSettingsPanel('danger', this)">Danger zone</button>
         </nav>
@@ -818,17 +819,6 @@
         </div>
 
         <div class="settings-panel" id="settings-panel-plan">
-          <div class="card js-admin-only">
-            <div class="card-header">
-              <h3><i class="fa-solid fa-tags"></i> Plan &amp; usage</h3>
-              <a class="btn btn-secondary btn-sm" href="/pricing" target="_blank" rel="noopener">
-                <i class="fa-solid fa-arrow-up-right-from-square"></i> View plans &amp; pricing
-              </a>
-            </div>
-            <div class="card-body" id="planUsageBody">
-              <p class="empty">Loading…</p>
-            </div>
-          </div>
           <div class="card js-admin-only" id="parseflowCard">
             <div class="card-header">
               <h3><i class="fa-solid fa-coins"></i> ParseFlow credits</h3>
@@ -839,7 +829,18 @@
           </div>
           <div class="card js-admin-only">
             <div class="card-header">
+              <h3><i class="fa-solid fa-bell"></i> Low-credit alerts</h3>
+            </div>
+            <div class="card-body" id="creditLimitsBody">
+              <p class="empty">Loading…</p>
+            </div>
+          </div>
+          <div class="card js-admin-only">
+            <div class="card-header">
               <h3><i class="fa-solid fa-layer-group"></i> ParseFlow plans</h3>
+              <a class="btn btn-secondary btn-sm" id="parseflowPricingLink" href="https://parseflow-web.vercel.app/pricing" target="_blank" rel="noopener noreferrer" data-credit-external>
+                <i class="fa-solid fa-arrow-up-right-from-square" aria-hidden="true"></i> View plans &amp; pricing
+              </a>
             </div>
             <div class="card-body" id="parseflowPlans">
               <p class="empty">Loading…</p>

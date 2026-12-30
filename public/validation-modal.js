@@ -537,6 +537,7 @@
           }
           return null;
         }
+        if (!res.ok && window.showCreditBlock?.(data.code, data.error)) return null;
         if (!res.ok) throw new Error(data.error || "Model Excel upload failed");
         return data;
       }
@@ -545,9 +546,11 @@
         if (showToast) showToast("Uploading Model Excel...", "info");
         const result = await doUpload(false, chosenMode);
         if (!result) return;
+        const spent = Number(result.creditsCharged) || 0;
+        if (spent) window.loadParseflowSummary?.().catch(() => {});
         if (showToast) {
           showToast(
-            `Uploaded ${result.totalSi} SIs (${result.approvedSi}/${result.totalSi} approved)`,
+            `Uploaded ${result.totalSi} SIs (${result.approvedSi}/${result.totalSi} approved)${spent ? ` · ${spent.toLocaleString("en-IN")} ParseFlow ${spent === 1 ? "credit" : "credits"} used` : ""}`,
             "success"
           );
         }
@@ -1066,7 +1069,8 @@
         if (
           document.getElementById("inAppFinalBillModal")?.classList.contains("show") ||
           document.getElementById("inAppSlotResultModal")?.classList.contains("show") ||
-          document.getElementById("inAppReuploadModeModal")?.classList.contains("show")
+          document.getElementById("inAppReuploadModeModal")?.classList.contains("show") ||
+          document.getElementById("creditAlertModal")?.classList.contains("show")
         ) {
           return;
         }

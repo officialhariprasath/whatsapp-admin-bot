@@ -46,9 +46,6 @@
           <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle theme" title="Theme">
             <i class="fa-solid fa-moon"></i>
           </button>
-          <a class="btn btn-secondary btn-sm" href="/pricing" target="_blank" rel="noopener">
-            <i class="fa-solid fa-arrow-up-right-from-square"></i> <span class="btn-label">Pricing page</span>
-          </a>
           <button type="button" class="btn btn-secondary btn-sm" onclick="openPasswordModal()">
             <i class="fa-solid fa-key"></i> <span class="btn-label">Password</span>
           </button>
@@ -123,7 +120,7 @@
 
         <section id="tab-plans" class="tab">
           <div class="page-toolbar">
-            <p class="page-toolbar-hint">Public plans appear on the customer pricing page.</p>
+            <p class="page-toolbar-hint">Internal plans. Customers now see ParseFlow plans and pricing.</p>
             <button class="btn btn-primary" onclick="openPlanModal()"><i class="fa-solid fa-plus"></i> New plan</button>
           </div>
           <div class="card">
@@ -232,7 +229,7 @@
             <input type="number" id="planSort" value="0">
           </div>
           <div class="form-group">
-            <label class="checkbox-label"><input type="checkbox" id="planPublic" checked> Show on pricing page</label>
+            <label class="checkbox-label"><input type="checkbox" id="planPublic" checked> Public plan</label>
             <label class="checkbox-label"><input type="checkbox" id="planActive" checked> Active</label>
           </div>
         </div>

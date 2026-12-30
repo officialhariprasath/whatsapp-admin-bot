@@ -520,6 +520,40 @@ async function initBillingTables(conn) {
   // NO ACTION: a role in use cannot be deleted, but deleting the whole organisation still cascades.
   await conn.query(`ALTER TABLE managers ADD COLUMN IF NOT EXISTS custom_role_id INT DEFAULT NULL REFERENCES custom_roles(id)`);
 
+  // One transaction, so a crash cannot leave the table without its exemptions.
+  await conn.query("BEGIN");
+  try {
+  await conn.query("SELECT pg_advisory_xact_lock(hashtext('parseflow_charges_init'))");
+  const { rows: hadCharges } = await conn.query("SELECT to_regclass('parseflow_charges') AS t");
+  await conn.query(`
+    CREATE TABLE IF NOT EXISTS parseflow_charges (
+      session_id INT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+      org_id INT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      messages INT NOT NULL,
+      credits INT NOT NULL CHECK (credits >= 0),
+      idempotency_key TEXT NOT NULL UNIQUE,
+      status VARCHAR(12) NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','charged','exempt')),
+      parseflow_ref TEXT,
+      created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+      charged_at TIMESTAMPTZ
+    )
+  `);
+  if (!hadCharges[0].t) {
+    // Sessions processed before credits existed are never charged afterwards.
+    await conn.query(`
+      INSERT INTO parseflow_charges (session_id, org_id, messages, credits, idempotency_key, status)
+      SELECT s.id, g.org_id, COALESCE(s.message_count, 0), 0, 'exempt-' || s.id, 'exempt'
+      FROM sessions s JOIN groups_table g ON g.code = s.group_code
+      WHERE g.org_id IS NOT NULL AND (s.model_excel_path IS NOT NULL OR s.model_uploaded_at IS NOT NULL)
+      ON CONFLICT DO NOTHING
+    `);
+  }
+  await conn.query("COMMIT");
+  } catch (err) {
+    await conn.query("ROLLBACK");
+    throw err;
+  }
+
   const { rows: orgs } = await conn.query("SELECT id FROM organizations ORDER BY id");
   for (const { id } of orgs) {
     await withBillingLock(id, async (tx) => {
@@ -674,7 +708,8 @@ async function initTenancy(conn) {
       updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
     )
   `);
-
+  // NULL means the default limits; an empty array turns low-credit alerts off.
+  await conn.query("ALTER TABLE org_integrations ADD COLUMN IF NOT EXISTS credit_alert_limits INT[]");
   const { rows: planCount } = await conn.query("SELECT COUNT(*)::int AS n FROM plans");
   if (!planCount[0].n) {
     await conn.query(`
@@ -1647,6 +1682,63 @@ async function clearParseflowApiKey(orgId) {
      SET parseflow_api_key = NULL, parseflow_connected_at = NULL, updated_at = NOW()
      WHERE org_id = $1`,
     [orgId]
+  );
+}
+
+async function getCreditAlertLimits(orgId) {
+  const { rows } = await pool.query("SELECT credit_alert_limits FROM org_integrations WHERE org_id = $1", [orgId]);
+  return rows[0]?.credit_alert_limits ?? null;
+}
+
+async function setCreditAlertLimits(orgId, limits) {
+  await pool.query(
+    `INSERT INTO org_integrations (org_id, credit_alert_limits, updated_at) VALUES ($1, $2, NOW())
+     ON CONFLICT (org_id) DO UPDATE SET credit_alert_limits = EXCLUDED.credit_alert_limits, updated_at = NOW()`,
+    [orgId, limits]
+  );
+}
+
+async function getCreditCharge(sessionId) {
+  const { rows } = await pool.query(
+    `SELECT session_id AS "sessionId", messages, credits, idempotency_key AS "idempotencyKey", status
+     FROM parseflow_charges WHERE session_id = $1`,
+    [sessionId]
+  );
+  return rows[0] || null;
+}
+
+async function reserveCreditCharge({ orgId, sessionId, messages, credits }) {
+  await pool.query(
+    `INSERT INTO parseflow_charges (session_id, org_id, messages, credits, idempotency_key)
+     VALUES ($1, $2, $3, $4, $5) ON CONFLICT (session_id) DO NOTHING`,
+    [sessionId, orgId, messages, credits, `bm-${require("crypto").randomUUID()}`]
+  );
+  return getCreditCharge(sessionId);
+}
+
+async function releaseCreditCharge(sessionId) {
+  await pool.query("DELETE FROM parseflow_charges WHERE session_id = $1 AND status = 'pending'", [sessionId]);
+}
+
+// Only read when the server runs with the automated-test bypass.
+async function setCreditTestEnforcement(orgId, on) {
+  await pool.query("ALTER TABLE org_integrations ADD COLUMN IF NOT EXISTS test_enforce BOOLEAN NOT NULL DEFAULT FALSE");
+  await pool.query(
+    `INSERT INTO org_integrations (org_id, test_enforce) VALUES ($1, $2)
+     ON CONFLICT (org_id) DO UPDATE SET test_enforce = EXCLUDED.test_enforce`,
+    [orgId, on]
+  );
+}
+
+async function getCreditTestEnforcement(orgId) {
+  const { rows } = await pool.query("SELECT to_jsonb(o)->>'test_enforce' AS on FROM org_integrations o WHERE org_id = $1", [orgId]);
+  return rows[0]?.on === "true";
+}
+
+async function completeCreditCharge(sessionId, ref) {
+  await pool.query(
+    "UPDATE parseflow_charges SET status = 'charged', parseflow_ref = $2, charged_at = NOW() WHERE session_id = $1",
+    [sessionId, ref]
   );
 }
 
@@ -2959,6 +3051,14 @@ module.exports = {
   getParseflowIntegration,
   setParseflowApiKey,
   clearParseflowApiKey,
+  getCreditAlertLimits,
+  setCreditAlertLimits,
+  getCreditCharge,
+  reserveCreditCharge,
+  completeCreditCharge,
+  releaseCreditCharge,
+  setCreditTestEnforcement,
+  getCreditTestEnforcement,
   getGroups,
   getGroupsForAgent,
   getGroupsForManager,

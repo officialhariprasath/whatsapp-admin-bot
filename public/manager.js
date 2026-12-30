@@ -812,11 +812,15 @@ async function refreshVisibleView() {
   await Promise.all(jobs);
 }
 
-connectLiveUpdates(refreshVisibleView);
+connectLiveUpdates(() => {
+  if (typeof refreshCreditAlerts === "function") refreshCreditAlerts();
+  return refreshVisibleView();
+});
 
 document.addEventListener("DOMContentLoaded", async () => {
   const ok = await ensureManager();
   if (!ok) return;
+  if (typeof startCreditAlerts === "function") startCreditAlerts({ staff: true });
   if (typeof bindBillingActionDelegation === "function") {
     bindBillingActionDelegation({
       showToast,

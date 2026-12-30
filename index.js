@@ -40,13 +40,22 @@ const {
   loginIdentifier,
 } = require("./identity");
 const { todayIndia, hourInTimeZone, minuteInTimeZone, DEFAULT_TZ } = require("./time");
-const { createParseflowClient, isValidParseflowKey, maskParseflowKey } = require("./parseflow-client");
+const { createParseflowClient, isValidParseflowKey, maskParseflowKey, resolveParseflowConfig } = require("./parseflow-client");
+const { DEFAULT_ALERT_LIMITS, parseAlertLimits, creditAlert, createCreditMeter } = require("./parseflow-credits");
 const { createMonitorBridge } = require("./monitor-bridge");
 
-const parseflow = createParseflowClient({ baseUrl: process.env.PARSEFLOW_API_URL || "http://127.0.0.1:8100" });
-const PARSEFLOW_CONSOLE_URL = (process.env.PARSEFLOW_CONSOLE_URL || "").replace(/\/+$/, "") || null;
+const parseflowConfig = resolveParseflowConfig();
+const parseflow = createParseflowClient({ baseUrl: parseflowConfig.apiUrl, timeoutMs: 10000 });
 const PARSEFLOW_WALLET_TTL_MS = 30 * 1000;
 const parseflowWalletCache = new Map();
+const creditsEnforced = async (orgId) => !parseflowConfig.testBypass || db.getCreditTestEnforcement(orgId);
+const creditMeter = createCreditMeter({
+  store: db,
+  client: parseflow,
+  creditsPerMessage: parseflowConfig.creditsPerMessage,
+  isEnforced: creditsEnforced,
+  onSpent: (orgId) => parseflowWalletCache.delete(orgId),
+});
 const {
   buildDashboardGroupRow,
   flattenMasterReportRows,
@@ -151,8 +160,8 @@ app.get(["/superadmin/login", "/superadmin/login/"], (req, res) => {
 app.get(["/superadmin", "/superadmin/"], (req, res) => {
   res.sendFile(path.join(__dirname, "public", "superadmin", "index.html"));
 });
-app.get("/pricing", (req, res) => {
-  res.sendFile(path.join(__dirname, "public", "pricing.html"));
+app.get(["/pricing", "/pricing.html"], (req, res) => {
+  res.redirect(302, parseflowConfig.pricingUrl);
 });
 
 app.use(
@@ -1648,6 +1657,18 @@ app.post(
         return res.status(400).json({ error: parseErr.message });
       }
 
+      const unstorable = parsed.siBlocks.find((b) => [...String(b.confidence ?? "")].length > 32);
+      if (unstorable) return res.status(400).json({ error: `SI.No ${unstorable.si_no}: Confidence is longer than 32 characters` });
+
+      const charge = await creditMeter.charge({
+        orgId: session.org_id,
+        sessionId: session.id,
+        messages: Number(session.message_count) || parsed.siBlocks.length,
+        description: `${session.group_code} · ${sessionDate} · ${session.slot}`,
+        isAdmin: req.user.role === "admin",
+      });
+      if (!charge.ok) return res.status(charge.status).json({ code: charge.code, error: charge.error });
+
       ensureModelExcelsDir();
       const ext = path.extname(req.file.originalname || "").toLowerCase() === ".xlsx" ? ".xlsx" : ".xlsm";
       const savedPath = path.join(MODEL_EXCELS_DIR, `model_${session.id}_${Date.now()}${ext}`);
@@ -1682,6 +1703,7 @@ app.post(
         approvedSi: updated.approved_si,
         editedSi: updated.edited_si,
         isValidated: Boolean(updated.validated_at),
+        creditsCharged: req.user.role === "admin" ? charge.creditsCharged : 0,
       });
     } catch (err) {
       res.status(500).json({ error: err.message });
@@ -2581,26 +2603,69 @@ async function parseflowWalletForOrg(orgId, apiKey, { refresh = false } = {}) {
   return result;
 }
 
+const PARSEFLOW_SCOPE_HELP = "This ParseFlow API key needs both the 'wallet:read' and 'process:text' scopes.";
+
+async function creditStateForOrg(orgId, { refresh = false } = {}) {
+  const [integration, saved] = await Promise.all([db.getParseflowIntegration(orgId), db.getCreditAlertLimits(orgId)]);
+  const limits = saved ?? DEFAULT_ALERT_LIMITS;
+  const result = integration ? await parseflowWalletForOrg(orgId, integration.apiKey, { refresh }) : null;
+  let wallet = result?.ok ? result.wallet : null;
+  let error = result && !result.ok ? { code: result.code, message: result.message } : null;
+  const alert = creditAlert({ connected: Boolean(integration), wallet, error, canSpend: result?.canSpend, limits });
+  if (wallet && result.canSpend === false) error = { code: "missing_scope", message: PARSEFLOW_SCOPE_HELP };
+  if (wallet) {
+    const low = alert?.level === "low" || alert?.level === "empty";
+    wallet = { ...wallet, lowCreditAlert: low, lowCreditThreshold: alert?.limit ?? limits[0] ?? 0 };
+  }
+  return { integration, limits, wallet, error, alert: (await creditsEnforced(orgId)) ? alert : null };
+}
+
 app.get("/api/parseflow/summary", resolveUser, requireAdmin, async (req, res) => {
   try {
-    const integration = await db.getParseflowIntegration(req.user.orgId);
-    const [walletResult, plans] = await Promise.all([
-      integration
-        ? parseflowWalletForOrg(req.user.orgId, integration.apiKey, { refresh: req.query.refresh === "1" })
-        : null,
+    const [state, plans] = await Promise.all([
+      creditStateForOrg(req.user.orgId, { refresh: req.query.refresh === "1" }),
       parseflow.getPlans(),
     ]);
+    const { integration } = state;
     res.json({
       connected: Boolean(integration),
       keyHint: integration ? maskParseflowKey(integration.apiKey) : null,
       connectedAt: integration?.connectedAt || null,
-      wallet: walletResult?.ok ? walletResult.wallet : null,
-      walletError: walletResult && !walletResult.ok ? { code: walletResult.code, message: walletResult.message } : null,
+      wallet: state.wallet,
+      walletError: state.error,
+      alert: state.alert,
+      alertLimits: state.limits,
+      creditsPerMessage: parseflowConfig.creditsPerMessage,
       plans,
-      consoleUrl: PARSEFLOW_CONSOLE_URL,
+      consoleUrl: parseflowConfig.rechargeUrl,
+      checkoutUrl: parseflowConfig.checkoutUrl,
+      pricingUrl: parseflowConfig.pricingUrl,
     });
   } catch (err) {
     res.status(500).json({ error: "Could not load ParseFlow details" });
+  }
+});
+
+// Staff who upload AI output learn only whether processing is blocked.
+app.get("/api/parseflow/status", resolveUser, async (req, res) => {
+  try {
+    if (!(await userCan(req.user, "model_upload"))) return res.json({ alert: null });
+    const { alert } = await creditStateForOrg(req.user.orgId);
+    res.json({ alert: alert && alert.level !== "low" ? { level: alert.level } : null });
+  } catch (err) {
+    res.status(500).json({ error: "Could not load ParseFlow status" });
+  }
+});
+
+app.put("/api/settings/parseflow/alerts", resolveUser, requireAdmin, denyImpersonation, async (req, res) => {
+  try {
+    const { limits, error } = parseAlertLimits(req.body?.limits);
+    if (error) return res.status(400).json({ error });
+    await db.setCreditAlertLimits(req.user.orgId, limits);
+    notifyOrg(req.user.orgId);
+    res.json({ alertLimits: limits });
+  } catch (err) {
+    res.status(500).json({ error: "Could not save the alert limits" });
   }
 });
 
@@ -2614,6 +2679,9 @@ app.put("/api/settings/parseflow", resolveUser, requireAdmin, denyImpersonation,
     if (!check.ok) {
       const status = check.code === "invalid_key" || check.code === "missing_scope" ? 400 : 502;
       return res.status(status).json({ error: check.message, code: check.code });
+    }
+    if (check.canSpend === false) {
+      return res.status(400).json({ error: PARSEFLOW_SCOPE_HELP, code: "missing_scope" });
     }
     await db.setParseflowApiKey(req.user.orgId, apiKey);
     parseflowWalletCache.set(req.user.orgId, { at: Date.now(), apiKey, result: check });
@@ -3393,6 +3461,11 @@ app.delete("/api/superadmin/plans/:id", requireSuperAdmin, async (req, res) => {
 });
 
 if (process.env.WHATSAPP_STUB === "1") {
+  app.post("/api/test/parseflow-enforce", async (req, res) => {
+    await db.setCreditTestEnforcement(Number(req.body?.orgId), req.body?.on !== false);
+    parseflow.clearPlansCache();
+    res.json({ success: true });
+  });
   app.get("/api/test/whatsapp-outbox", (req, res) => {
     res.json(whatsappOutbox);
   });

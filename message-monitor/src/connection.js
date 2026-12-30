@@ -52,13 +52,15 @@ function summarizeGroups(map) {
  * Owns the single WhatsApp connection.
  * status: disconnected | connecting | qr | pairing | linking | connected | reconnecting
  */
-export function createConnection({ store, makeSocket, renderQr, log = () => {}, groupRefreshMs = 10000, pairCooldownMs = 15000, pairTimeoutMs = 150000, handshakeMs = 45000, now = Date.now }) {
+export function createConnection({ store, makeSocket, renderQr, log = () => {}, groupRefreshMs = 10000, pairCooldownMs = 15000, pairTimeoutMs = 150000, handshakeMs = 45000, replacedRetries = 0, replacedDelayMs = 15000, now = Date.now }) {
   let session = null;
   let status = "disconnected";
   let qr = null;
   let pairing = null; // { phone, code } while linking by phone number
   let pairTimer = null;
   let lastPairAt = -Infinity;
+  let replaced = 0;
+  let retryTimer = null;
   let saved = null; // linked account kept on disk while disconnected
   let message = null;
   let connectedAt = null;
@@ -212,6 +214,14 @@ export function createConnection({ store, makeSocket, renderQr, log = () => {}, 
       } else if (FATAL[code]) {
         reset(FATAL[code], accountOf(s.auth.state.creds));
         await serial(() => (session === s ? teardown({ wipe: !linked }) : null));
+        // During a deploy the outgoing server can briefly hold the same session.
+        if (code === 440 && linked && replaced < replacedRetries) {
+          replaced += 1;
+          retryTimer = setTimeout(() => {
+            if (status === "disconnected" && saved) start().catch((err) => log(err.message));
+          }, replacedDelayMs);
+          retryTimer.unref?.();
+        }
       } else if (linked && code !== RESTART_REQUIRED && u.lastDisconnect?.initiatedBy === "local") {
         // Baileys does not reconnect after a local close.
         reset("The WhatsApp connection stopped. Connect again to retry.", accountOf(s.auth.state.creds));
@@ -363,6 +373,7 @@ export function createConnection({ store, makeSocket, renderQr, log = () => {}, 
       return serial(async () => {
         clearTimeout(groupTimer);
         clearTimeout(pairTimer);
+        clearTimeout(retryTimer);
         await teardown({ wipe: false });
       });
     },

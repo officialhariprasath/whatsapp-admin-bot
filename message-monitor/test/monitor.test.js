@@ -242,6 +242,18 @@ test("cancel never removes a completed link, and saved links are protected", asy
   assert.match(out.message, /Linked devices/);
 });
 
+test("a replaced session is retried a limited number of times", async () => {
+  const { conn, socks, emit, pair } = setup({ replacedRetries: 1, replacedDelayMs: 10 });
+  await pair();
+  await emit(closed(440));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(conn.snapshot().status, "reconnecting");
+  await emit(closed(440));
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(socks.length, 2);
+  assert.equal(conn.snapshot().status, "disconnected");
+});
+
 test("control API requires the token", async () => {
   const { conn } = setup();
   const server = createServer({ connection: conn, token: "t" });

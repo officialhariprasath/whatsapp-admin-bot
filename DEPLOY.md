@@ -169,6 +169,14 @@ On the **free** plan the service **sleeps** after idle time; the **first** reque
 
 ---
 
+### Message Monitor
+- `npm install` also installs the packages in `message-monitor/`. If that step fails, BillMaster still builds and the server log shows a warning.
+- On Render the encrypted WhatsApp session is kept in the `message_monitor_auth` table, so it survives restarts and redeploys.
+- Only the admin of organization 1 can use it. Set `MONITOR_ORG_ID` to choose another organization.
+- Optional: set `MONITOR_SESSION_KEY` to a long random value to encrypt the session with its own key. Changing it means linking WhatsApp again.
+- Set `MONITOR_AUTOSTART=0` to turn the monitor off.
+- On the free plan the monitor stops whenever the service sleeps.
+
 ## 🔄 Updating Your App
 
 After making code changes locally:

@@ -3510,7 +3510,7 @@ if (process.env.WHATSAPP_STUB === "1") {
   });
 }
 
-const monitorBridge = createMonitorBridge();
+const monitorBridge = createMonitorBridge({ pool: db.pool });
 monitorBridge.mount(app, resolveUser, requireAdmin, denyImpersonation);
 
 // Global JSON error handler (prevents HTML stack traces on malformed JSON or oversized bodies)

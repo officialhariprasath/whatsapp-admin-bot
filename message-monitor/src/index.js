@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import makeWASocket, { Browsers, defaultReconnectPolicy, isJidBroadcast, makeCacheableSignalKeyStore, proto } from "baileys";
 import pino from "pino";
 import QRCode from "qrcode";
-import { openAuthStore } from "./auth-store.js";
+import { openMemoryStore } from "./memory-store.js";
 import { createConnection, isLinked } from "./connection.js";
 import { createCipher, loadOrCreateSecret } from "./secrets.js";
 import { createHandler } from "./server.js";
@@ -13,7 +13,20 @@ import { createHandler } from "./server.js";
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const dataDir = process.env.MONITOR_DATA_DIR || path.join(root, "session");
 const port = Number(process.env.MONITOR_PORT) || 3105;
-fs.mkdirSync(dataDir, { recursive: true });
+// Hosted mode: BillMaster starts this process and keeps the session in its database.
+const hosted = process.env.MONITOR_STORE === "ipc" && typeof process.send === "function";
+if (!hosted) fs.mkdirSync(dataDir, { recursive: true });
+
+const send = (msg) => process.connected && process.send(msg);
+const initialRows = hosted
+  ? new Promise((resolve) => process.once("message", (msg) => resolve(msg.rows || [])))
+  : null;
+
+async function openStore(cipher) {
+  if (hosted) return openMemoryStore(await initialRows, cipher, (batch) => send({ type: "save", batch }));
+  const { openAuthStore } = await import("./auth-store.js");
+  return openAuthStore(path.join(dataDir, "auth.db"), cipher);
+}
 
 const log = (msg) => console.log(`[monitor ${new Date().toISOString()}] ${msg}`);
 process.on("unhandledRejection", (err) => log(`unhandled rejection: ${err?.message || err}`));
@@ -32,10 +45,11 @@ server.on("error", (err) => {
 });
 
 server.listen(port, "127.0.0.1", async () => {
-  const store = openAuthStore(path.join(dataDir, "auth.db"), createCipher(sessionKey));
+  const store = await openStore(createCipher(sessionKey));
   const connection = createConnection({
     store,
     log,
+    replacedRetries: hosted ? 3 : 0,
     renderQr: (text) => QRCode.toDataURL(text, { width: 280, margin: 2, errorCorrectionLevel: "L" }),
     makeSocket: ({ creds, keys }, { pairing } = {}) =>
       makeWASocket({
@@ -57,9 +71,14 @@ server.listen(port, "127.0.0.1", async () => {
   log(`listening on 127.0.0.1:${port}`);
   const shutdown = async () => {
     await connection.stop().catch(() => {});
+    store.flush?.();
     process.exit(0);
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
+  if (hosted) {
+    process.on("disconnect", shutdown);
+    process.on("message", (msg) => msg?.type === "stop" && shutdown());
+  }
   connection.resume().catch((err) => log(`resume failed: ${err.message}`));
 });

@@ -2,6 +2,9 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const express = require("express");
 const { createMonitorBridge } = require("../monitor-bridge");
+const fs = require("fs");
+const path = require("path");
+const { monitorSessionKey } = require("../monitor-store");
 const ui = require("../public/monitor-ui");
 
 const refused = () => Object.assign(new TypeError("fetch failed"), { cause: { code: "ECONNREFUSED" } });
@@ -74,6 +77,33 @@ test("bridge forwards only the phone number and passes on pairing errors", async
   assert.deepEqual(bodies, [{ phone: "919000000000" }]);
 });
 
+test("bridge explains why the monitor cannot start", async (t) => {
+  const fetchImpl = async () => {
+    throw refused();
+  };
+  const reason = async (opts) => {
+    const call = await serve(createMonitorBridge({ env: {}, fetchImpl, ...opts }), t);
+    return (await (await call("/status", { headers: { "x-auth-token": "a" } })).json()).error;
+  };
+  assert.match(await reason({ dir: path.join(__dirname, "missing"), nodeVersion: "24.0.0" }), /not installed/);
+  assert.match(await reason({ nodeVersion: "20.11.0" }), /Node\.js 22\.13/);
+});
+
+test("npm install also installs the monitor", () => {
+  const pkg = require("../package.json");
+  assert.match(pkg.scripts.postinstall, /install-monitor\.js/);
+  assert.ok(fs.existsSync(path.join(__dirname, "..", "scripts", "install-monitor.js")));
+});
+
+test("session key is stable and 32 bytes", () => {
+  const a = monitorSessionKey({ DATABASE_URL: "postgres://a" });
+  assert.match(a, /^[0-9a-f]{64}$/);
+  assert.equal(a, monitorSessionKey({ DATABASE_URL: "postgres://a" }));
+  assert.notEqual(a, monitorSessionKey({ DATABASE_URL: "postgres://b" }));
+  assert.equal(monitorSessionKey({ MONITOR_SESSION_KEY: "ab".repeat(32) }), "ab".repeat(32));
+  assert.match(monitorSessionKey({ MONITOR_SESSION_KEY: "any passphrase" }), /^[0-9a-f]{64}$/);
+});
+
 test("top bar button is compact once connected", () => {
   assert.deepEqual([ui.topbar({ status: "disconnected" }).compact, ui.topbar({ status: "disconnected" }).label], [false, "Connect WhatsApp"]);
   const on = ui.topbar({ status: "connected", account: { phone: "+911" } });
@@ -102,6 +132,7 @@ test("monitor page offers the right action per state", () => {
   assert.deepEqual(ui.describe({ status: "disconnected" }).actions, ["connect"]);
   assert.deepEqual(ui.describe({ status: "qr" }).actions, ["cancel"]);
   assert.deepEqual(ui.describe({ status: "offline" }).actions, ["retry"]);
+  assert.equal(ui.describe({ status: "offline", error: "Not installed" }).text, "Not installed");
   const connected = ui.describe({ status: "connected", account: { phone: "+911" } });
   assert.deepEqual(connected.actions, ["logout"]);
   assert.match(connected.text, /\+911/);

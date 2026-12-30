@@ -79,7 +79,7 @@
       case "reconnecting":
         return { text: `Reconnecting ${who(s) || "to WhatsApp"}…`, actions: ["logout"] };
       case "offline":
-        return { text: "Could not reach the monitoring service.", actions: ["retry"] };
+        return { text: s.error || "Could not reach the monitoring service.", actions: ["retry"] };
       case "unavailable":
         return { text: s.error || "Message Monitor is not available.", actions: [] };
       default:
@@ -127,7 +127,7 @@
     if (res.ok) return body;
     if (res.status === 403) return { status: "unavailable", error: body.error };
     if (res.status === 401) return { status: "unavailable", error: "Your session expired. Please log in again." };
-    throw new Error(body.error || "Request failed");
+    throw Object.assign(new Error(body.error || "Request failed"), { reason: body.code === "MONITOR_OFFLINE" ? body.error : null });
   }
 
   function setState(next) {
@@ -253,8 +253,8 @@
     let next;
     try {
       next = await call("GET", "/status");
-    } catch {
-      next = { status: "offline" };
+    } catch (err) {
+      next = { status: "offline", error: err.reason || null };
     }
     if (mine !== seq) return;
     setState(next);

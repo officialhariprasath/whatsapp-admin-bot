@@ -11,6 +11,7 @@ const PAIR_EXPIRED = "The pairing code expired. Request a new one.";
 const PAIR_FAILED = "WhatsApp could not finish linking. Request a new code and try again.";
 const FORGET_HINT = "Disconnected here. Also remove this device under Linked devices on your phone.";
 const UNREACHABLE = "Could not reach WhatsApp. Check the internet connection and try again.";
+const GROUP_RETRY_MS = [15000, 30000, 60000, 120000, 300000];
 
 // creds.registered is set midway through code pairing, so only a signed account counts.
 export const isLinked = (creds) => Boolean(creds?.me?.id && creds.account);
@@ -76,6 +77,9 @@ export function createConnection({ store, makeSocket, renderQr, log = () => {}, 
   let groupsError = null;
   let lastGroupFetch = 0;
   let groupTimer = null;
+  let groupMap = {};
+  let groupRetries = 0;
+  let groupFetch = null; // { s, done, again, renames } while a fetch is running
   let chain = Promise.resolve();
 
   const serial = (fn) => {
@@ -100,7 +104,15 @@ export function createConnection({ store, makeSocket, renderQr, log = () => {}, 
     groupsLoaded = false;
     groupsError = null;
     lastGroupFetch = 0;
+    groupMap = {};
+    dropGroupFetch();
+  }
+
+  function dropGroupFetch() {
     clearTimeout(groupTimer);
+    groupTimer = null;
+    groupRetries = 0;
+    groupFetch = null;
   }
 
   async function teardown({ wipe }) {
@@ -118,28 +130,97 @@ export function createConnection({ store, makeSocket, renderQr, log = () => {}, 
     if (wipe) store.wipe();
   }
 
-  async function fetchGroups(s, force = false) {
-    if (session !== s || status !== "connected") return;
-    if (!force && now() - lastGroupFetch < groupRefreshMs) return;
+  function publishGroups(map) {
+    groupMap = map;
+    groups = summarizeGroups(map);
+    tell("groups", groups, map);
+  }
+
+  function fetchGroups(s, force = false) {
+    if (session !== s || status !== "connected") return Promise.resolve();
+    if (groupFetch) {
+      if (force) groupFetch.again = true;
+      return groupFetch.done;
+    }
+    if (!force && now() - lastGroupFetch < groupRefreshMs) return Promise.resolve();
     lastGroupFetch = now();
+    clearTimeout(groupTimer);
+    groupTimer = null;
+    const run = { s, again: false, renames: [] };
+    groupFetch = run;
+    run.done = loadGroups(run);
+    return run.done;
+  }
+
+  async function loadGroups(run) {
+    const { s } = run;
     try {
       const map = await s.sock.groupFetchAllParticipating();
-      if (session !== s) return;
-      groups = summarizeGroups(map);
+      if (session !== s || groupFetch !== run) return;
+      groupFetch = null;
       groupsLoaded = true;
       groupsError = null;
-      tell("groups", groups, map);
+      groupRetries = 0;
+      publishGroups(renamed(map || {}, run.renames) || map || {});
+      if (run.again) scheduleGroupFetch(s);
     } catch (err) {
-      if (session !== s) return;
+      if (session !== s || groupFetch !== run) return;
+      groupFetch = null;
       log(`group fetch failed: ${err.message}`);
-      groupsError = "Could not load WhatsApp groups. Try refreshing.";
+      applyRenames(run.renames);
+      const delay = GROUP_RETRY_MS[groupRetries];
+      if (delay === undefined) {
+        groupsError = "Could not load WhatsApp groups. Try refreshing.";
+        return;
+      }
+      groupRetries += 1;
+      groupsError = "Could not load WhatsApp groups. Retrying automatically.";
+      scheduleGroupFetch(s, delay);
     }
   }
 
-  function scheduleGroupFetch(s) {
+  function scheduleGroupFetch(s, delay = 3000) {
     clearTimeout(groupTimer);
-    groupTimer = setTimeout(() => fetchGroups(s, true), 3000);
+    groupTimer = setTimeout(() => {
+      groupTimer = null;
+      fetchGroups(s, true);
+    }, delay);
     groupTimer.unref?.();
+  }
+
+  /** While WhatsApp is refusing requests, membership changes wait for the retry schedule. */
+  function onMembershipChange(s) {
+    if (session !== s) return;
+    if (!groupRetries) scheduleGroupFetch(s);
+    else if (groupRetries >= GROUP_RETRY_MS.length && !groupTimer) scheduleGroupFetch(s, GROUP_RETRY_MS.at(-1));
+  }
+
+  /** A copy of `map` with the new names applied, or null when nothing changed. */
+  function renamed(map, list) {
+    let out = null;
+    for (const u of list) {
+      if (!u?.id || typeof u.subject !== "string" || !u.subject) continue;
+      const src = out || map;
+      const k = src[u.id]?.id === u.id ? u.id : Object.keys(src).find((key) => src[key]?.id === u.id);
+      if (k === undefined || src[k].subject === u.subject) continue;
+      out = { ...src, [k]: { ...src[k], subject: u.subject } };
+    }
+    return out;
+  }
+
+  /**
+   * Baileys emits groups.update for every group it fetches, so fetching again here would loop
+   * until WhatsApp rate-limits the account. Names are applied in place instead.
+   */
+  function applyRenames(list) {
+    const next = groupsLoaded && list.length ? renamed(groupMap, list) : null;
+    if (next) publishGroups(next);
+  }
+
+  function onGroupsUpdate(s, list) {
+    if (session !== s || !Array.isArray(list)) return;
+    if (groupFetch) groupFetch.renames.push(...list.filter((u) => u?.subject && !Array.isArray(u.participants)));
+    else applyRenames(list);
   }
 
   function abandon(s, msg) {
@@ -204,12 +285,14 @@ export function createConnection({ store, makeSocket, renderQr, log = () => {}, 
       s.auth.saveCreds();
       log("connected");
       tell("link", "up");
+      dropGroupFetch();
       fetchGroups(s, true);
     }
     if (u.connection === "close") {
       const code = u.lastDisconnect?.error?.output?.statusCode;
       log(`closed (${code ?? "unknown"})`);
       qr = null;
+      dropGroupFetch();
       const linked = isLinked(s.auth.state.creds);
       if (linked) {
         const local = u.lastDisconnect?.initiatedBy === "local" && code !== RESTART_REQUIRED;
@@ -272,11 +355,9 @@ export function createConnection({ store, makeSocket, renderQr, log = () => {}, 
       onUpdate(s, u).catch((err) => log(`update failed: ${err.message}`));
     });
     if (pairing) s.sock.ws?.on("CB:notification,type:link_code_companion_reg", (node) => onCodeEntered(s, node));
-    s.sock.ev.on("groups.upsert", () => scheduleGroupFetch(s));
-    s.sock.ev.on("group-participants.update", () => scheduleGroupFetch(s));
-    s.sock.ev.on("groups.update", (list) => {
-      if (Array.isArray(list) && list.some((g) => g?.subject)) scheduleGroupFetch(s);
-    });
+    s.sock.ev.on("groups.upsert", () => onMembershipChange(s));
+    s.sock.ev.on("group-participants.update", () => onMembershipChange(s));
+    s.sock.ev.on("groups.update", (list) => onGroupsUpdate(s, list));
     Promise.resolve()
       .then(() => s.sock.connect())
       .catch(() => {}); // failures are handled through connection.update
@@ -384,7 +465,10 @@ export function createConnection({ store, makeSocket, renderQr, log = () => {}, 
       });
     },
     async refreshGroups() {
-      if (session) await fetchGroups(session);
+      if (session) {
+        if (groupRetries >= GROUP_RETRY_MS.length && now() - lastGroupFetch >= groupRefreshMs) groupRetries = 0;
+        await fetchGroups(session);
+      }
       return snapshot();
     },
     stop() {

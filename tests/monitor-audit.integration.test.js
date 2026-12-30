@@ -228,3 +228,31 @@ test("odd text and high volume across 120 groups", async (t) => {
   assert.deepEqual([r.counts.messages, r.counts.deletes], [4801, 480]);
   assert.equal(await a.ingest(events.slice(0, 200)), 0);
 });
+
+test("named sessions are frozen on messages and their changes", async () => {
+  const a = createMonitorAudit(env.pool);
+  const g = "named@g.us";
+  await a.syncGroups([{ id: g, name: "Named", members: 3 }]);
+  const put = (sessions) => stack.api(`/groups/${encodeURIComponent(g)}/cutoffs`, { method: "PUT", body: { sessions } });
+  assert.equal((await put([{ name: "Afternoon", cutoff: "15:00" }, { name: "Evening", cutoff: "18:00" }])).status, 200);
+  assert.equal((await put([{ cutoff: "15:00" }, { cutoff: "15:00" }])).status, 400);
+  const grp = (await a.overview()).groups.find((x) => x.id === g);
+  assert.deepEqual(grp.sessions, [{ name: "Afternoon", cutoff: "15:00" }, { name: "Evening", cutoff: "18:00" }]);
+  const ev = (o, hm) => ({ groupId: g, senderId: "1@lid", kind: "text", at: ist(hm), receivedAt: ist(hm), ...o });
+  await a.ingest([
+    ev({ type: "message", waId: "a", text: "a" }, "14:50"),
+    ev({ type: "edit", waId: "a1", targetId: "a", text: "a1" }, "14:55"),
+    ev({ type: "edit", waId: "a2", targetId: "a", text: "a2" }, "15:02"),
+    ev({ type: "message", waId: "b", text: "b" }, "15:05"),
+    ev({ type: "edit", waId: "b1", targetId: "b", text: "b1" }, "15:10"),
+    ev({ type: "delete", waId: "b2", targetId: "b" }, "18:05"),
+  ]);
+  await put([{ name: "Renamed", cutoff: "15:00" }]);
+  const items = (await a.activity({ group: g })).items.reverse();
+  assert.deepEqual(items.map((i) => [i.text || "del", i.session, i.timing]), [
+    ["a", "Afternoon", null], ["a1", "Afternoon", "before"], ["a2", "Afternoon", "after"],
+    ["b", "Evening", null], ["b1", "Evening", "before"], ["del", "Evening", "after"],
+  ]);
+  await a.setCutoffs(g, ["15:00", "20:00"]);
+  assert.deepEqual((await a.overview()).groups.find((x) => x.id === g).sessions, [{ name: "Renamed", cutoff: "15:00" }, { name: "", cutoff: "20:00" }]);
+});

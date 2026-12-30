@@ -157,9 +157,9 @@
     count.textContent = g.active ? `${g.members} member${g.members === 1 ? "" : "s"}` : "No longer in this group";
     const cuts = document.createElement("span");
     cuts.className = "monitor-group-cuts";
-    if (g.cutoffs.length) cuts.textContent = `Cutoff ${g.cutoffs.map(window.monitorActivity.fmtCutoff).join(", ")}`;
+    if (g.cutoffs.length) cuts.textContent = `Sessions: ${window.monitorActivity.sessionSummary(g)}`;
     else {
-      cuts.textContent = "Set cutoff";
+      cuts.textContent = "Set sessions";
       cuts.dataset.empty = "1";
     }
     b.append(name, count, cuts);
@@ -235,7 +235,7 @@
     if ($("monitorNote").textContent !== note) $("monitorNote").textContent = note;
     $("monitorNote").hidden = !note;
     const stored = state.status !== "unavailable" && window.monitorActivity.groups([], false).length > 0;
-    let groupNote = (state.groups?.length && state.groupsError) || "";
+    let groupNote = ((state.groups?.length || stored) && state.groupsError) || "";
     if (stored && state.status === "offline") groupNote = describe(state).text;
     else if (stored && state.status === "disconnected") groupNote = state.message || "WhatsApp is not connected, so new messages are not being captured.";
     $("monitorGroupNote").textContent = groupNote;

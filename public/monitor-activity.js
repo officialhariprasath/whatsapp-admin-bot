@@ -13,6 +13,9 @@
   const KIND = { image: "Photo", video: "Video", audio: "Audio", document: "Document", sticker: "Sticker", location: "Location", contact: "Contact", poll: "Poll", event: "Event", other: "Other message" };
   const REASON = { lost: "Connection lost", restart: "Server or monitor restarted", logged_out: "Logged out from WhatsApp", manual: "Disconnected manually", stopped: "Connection stopped" };
   const MAX_CUTOFFS = 24;
+  const MAX_NAME = 40;
+  const PRESET = ["13:00", "15:00", "18:00", "20:00"];
+  const HHMM = /^([01]\d|2[0-3]):[0-5]\d$/;
 
   const timeFmt = new Intl.DateTimeFormat("en-IN", { timeZone: TZ, day: "numeric", month: "short", hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true });
   const dayFmt = new Intl.DateTimeFormat("en-CA", { timeZone: TZ, year: "numeric", month: "2-digit", day: "2-digit" });
@@ -22,6 +25,41 @@
   function fmtCutoff(c) {
     const [h, m] = c.split(":").map(Number);
     return `${h % 12 || 12}:${String(m).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`;
+  }
+
+  const defaultSessionName = (c) => fmtCutoff(c).replace(":00 ", " ");
+  /** IST clock time of a timestamp, as HH:MM. */
+  const clock = (v) => new Date(new Date(v).getTime() + 330 * 60000).toISOString().slice(11, 16);
+  const sessionLabel = (e) => e.session || (e.cutoffAt ? defaultSessionName(clock(e.cutoffAt)) : "");
+  const groupSessions = (g) => (g.sessions || (g.cutoffs || []).map((cutoff) => ({ name: "", cutoff }))).map((s) => ({ name: s.name || "", cutoff: s.cutoff }));
+
+  function sessionSummary(g) {
+    return groupSessions(g)
+      .map((s) => (s.name && s.name !== defaultSessionName(s.cutoff) ? `${s.name} (until ${fmtCutoff(s.cutoff)})` : defaultSessionName(s.cutoff)))
+      .join(", ");
+  }
+
+  /** Each session starts when the one before it ends. */
+  function sessionRows(cutoffs) {
+    const list = [...new Set(cutoffs.filter((c) => HHMM.test(c || "")))].sort();
+    return list.map((cutoff, i) => ({ cutoff, start: i ? fmtCutoff(list[i - 1]) : `${fmtCutoff(list[list.length - 1])} (previous day)` }));
+  }
+
+  function checkSessions(list) {
+    if (list.length > MAX_CUTOFFS) return `A group can have at most ${MAX_CUTOFFS} sessions.`;
+    const seen = new Set();
+    for (const s of list) {
+      if (!HHMM.test(s.cutoff || "")) return "Choose an end time for every session.";
+      if (seen.has(s.cutoff)) return `Two sessions end at ${fmtCutoff(s.cutoff)}. Give each session its own end time.`;
+      if ((s.name || "").trim().length > MAX_NAME) return `Session names can have at most ${MAX_NAME} characters.`;
+      seen.add(s.cutoff);
+    }
+    return "";
+  }
+
+  function alertText(n) {
+    if (!n) return "";
+    return n === 1 ? "1 change was made after its session ended." : `${n} changes were made after their sessions ended.`;
   }
 
   function person(p) {
@@ -63,7 +101,7 @@
   /** Live groups win for names; stored groups supply cutoffs and keep history reachable while offline. */
   function mergeGroups(live, stored, liveLoaded) {
     const byId = new Map((stored || []).map((g) => [g.id, g]));
-    const out = (live || []).map((g) => ({ ...g, active: true, cutoffs: byId.get(g.id)?.cutoffs || [], saved: byId.has(g.id) }));
+    const out = (live || []).map((g) => ({ ...g, active: true, cutoffs: byId.get(g.id)?.cutoffs || [], sessions: byId.get(g.id)?.sessions, saved: byId.has(g.id) }));
     const seen = new Set(out.map((g) => g.id));
     for (const g of stored || []) {
       if (!seen.has(g.id)) out.push({ ...g, active: liveLoaded ? false : g.active, saved: true });
@@ -71,7 +109,7 @@
     return out;
   }
 
-  const api = { fmtTime, fmtCutoff, today, person, body, duration, query, addCutoff, mergeGroups };
+  const api = { fmtTime, fmtCutoff, today, person, body, duration, query, addCutoff, mergeGroups, defaultSessionName, sessionLabel, sessionSummary, sessionRows, checkSessions, alertText };
   if (typeof module !== "undefined" && module.exports) {
     module.exports = api;
     return;
@@ -91,6 +129,7 @@
   let gapKey = "";
   let optionKey = "";
   let started = false;
+  let autoDay = ""; // the default date filter follows the calendar until someone picks another day
   let blocked = false;
   let opener = null;
   let modalSeq = 0;
@@ -165,6 +204,8 @@
     head.append(typeChip(e));
     const t = timingChip(e);
     if (t) head.append(t);
+    const session = sessionLabel(e);
+    if (session) head.append(chip(`${session} session`, "session"));
     if (e.edited) head.append(chip("Later edited", "muted"));
     if (e.deleted) head.append(chip("Later deleted", "muted"));
     if (e.offline) head.append(chip("Delivered after reconnect", "muted"));
@@ -173,6 +214,7 @@
     meta.append(el("strong", "", person(e.sender)), el("span", "", ` in ${e.groupName}`));
     if (e.byAdmin && e.author) meta.append(el("span", "", ` · message by ${person(e.author)}`));
     b.append(head, meta, content(e));
+    if (e.timing === "after" && e.cutoffAt) b.append(el("span", "monitor-late", `${e.type === "delete" ? "Deleted" : "Edited"} after the ${session} session ended (${fmtTime(e.cutoffAt)})`));
     li.append(b);
     return li;
   }
@@ -204,6 +246,10 @@
     $("monitorStatDeletes").textContent = c.deletes;
     $("monitorFlagCount").textContent = c.after ? `${c.after} change${c.after === 1 ? "" : "s"} after cutoff` : "Times in IST";
     $("monitorFlagCount").dataset.flag = c.after ? "1" : "";
+    const text = alertText(c.after);
+    if ($("monitorAlertText").textContent !== text) $("monitorAlertText").textContent = text;
+    $("monitorAlert").hidden = !text;
+    $("monitorAlertBtn").textContent = $("monitorFAfter").checked ? "Show all activity" : "View alerts";
   }
 
   function renderOverview() {
@@ -263,17 +309,25 @@
     clearTimeout(timer);
     const mine = ++seq;
     loading = mine;
+    if (autoDay && autoDay !== today()) {
+      if ($("monitorFDate").value === autoDay) {
+        $("monitorFDate").value = autoDay = today();
+        pages = 0;
+      }
+      autoDay = today();
+    }
     // Keep older pages in place while someone is reading them.
     const keep = background && pages > 1;
     try {
-      const [ov, feed] = await Promise.all([call("/overview"), keep ? null : call(`/activity?${query(filters())}`)]);
+      const [ov, feed] = await Promise.all([call("/overview"), keep ? call(`/activity?${query(filters())}&limit=1`) : call(`/activity?${query(filters())}`)]);
       if (mine !== seq) return;
       overview = ov;
       blocked = false;
       $("monitorFilters").hidden = false;
       renderOverview();
       onGroups();
-      if (feed) {
+      if (keep) renderCounts(feed.counts);
+      else if (feed) {
         items = feed.items;
         next = feed.next;
         pages = 1;
@@ -353,6 +407,7 @@
     fact(dl, "Group", h.groupName);
     if (h.original) {
       fact(dl, "Sent by", person(h.original.sender));
+      if (h.original.cutoffAt) fact(dl, "Session", sessionLabel(h.original));
       fact(dl, "Cutoff", h.original.cutoffAt ? fmtTime(h.original.cutoffAt) : h.original.timing === "unknown" ? "Unknown" : "No cutoff set");
     }
     out.push(dl);
@@ -393,23 +448,20 @@
     }
   }
 
+  function button(text, cls, onclick) {
+    const b = el("button", cls, text);
+    b.type = "button";
+    b.onclick = onclick;
+    return b;
+  }
+
   function showCutoffs(group, from) {
-    const mine = openModal("Cutoff times", from);
-    let list = [...group.cutoffs];
+    const mine = openModal("Sessions", from);
+    let list = groupSessions(group);
+    let views = [];
     const form = el("form", "monitor-cutoffs");
     form.noValidate = true;
-    const chips = el("ul", "monitor-cutoff-list");
-    const field = el("div", "form-group");
-    const label = el("label", "", "Add a daily cutoff (IST)");
-    label.htmlFor = "monitorCutoffInput";
-    const line = el("div", "monitor-cutoff-add");
-    const input = el("input");
-    input.type = "time";
-    input.id = "monitorCutoffInput";
-    const add = el("button", "btn btn-secondary", "Add");
-    add.type = "button";
-    line.append(input, add);
-    field.append(label, line);
+    const table = el("div", "monitor-sessions");
     const err = el("p", "monitor-note");
     err.setAttribute("role", "alert");
     err.hidden = true;
@@ -417,67 +469,120 @@
       err.textContent = t;
       err.hidden = !t;
     };
+    const cell = (label, node) => {
+      const c = el("div", "monitor-session-cell");
+      const l = el("span", "monitor-session-label", label);
+      l.setAttribute("aria-hidden", "true");
+      c.append(l, node);
+      return c;
+    };
+
+    // Rows stay where they are while being edited, so typing a time never moves focus.
+    function refresh() {
+      const starts = new Map(sessionRows(list.map((s) => s.cutoff)).map((r) => [r.cutoff, r.start]));
+      list.forEach((s, i) => {
+        const v = views[i];
+        const valid = HHMM.test(s.cutoff);
+        v.start.textContent = starts.get(s.cutoff) || "–";
+        v.name.placeholder = valid ? defaultSessionName(s.cutoff) : "Name";
+        const which = s.name.trim() || (valid ? defaultSessionName(s.cutoff) : `session ${i + 1}`);
+        v.x.setAttribute("aria-label", `Remove ${which}`);
+      });
+      add.disabled = list.length >= MAX_CUTOFFS;
+    }
+
     function draw() {
-      chips.replaceChildren(
-        ...list.map((c) => {
-          const li = el("li");
-          const x = el("button", "", "×");
-          x.type = "button";
-          x.setAttribute("aria-label", `Remove ${fmtCutoff(c)}`);
-          x.onclick = () => {
-            list = list.filter((v) => v !== c);
-            say("");
-            draw();
-            input.focus();
-          };
-          li.append(el("span", "", fmtCutoff(c)), x);
-          return li;
-        })
-      );
-      if (!list.length) chips.append(el("li", "monitor-cutoff-none", "No cutoff times yet."));
-    }
-    function take() {
-      const r = addCutoff(list, input.value);
-      say(r.error);
-      if (r.error) return false;
-      list = r.list;
-      input.value = "";
-      draw();
-      return true;
-    }
-    add.onclick = () => {
-      take();
-      input.focus();
-    };
-    input.onkeydown = (e) => {
-      if (e.key === "Enter") {
-        e.preventDefault();
-        take();
+      views = [];
+      if (!list.length) {
+        table.replaceChildren(el("p", "monitor-help", "No sessions yet. Add one or use the standard times."));
+        return refresh();
       }
-    };
+      const head = el("div", "monitor-session-row monitor-session-head");
+      head.setAttribute("aria-hidden", "true");
+      head.append(el("span", "", "Session"), el("span", "", "Starts"), el("span", "", "Ends (cutoff)"), el("span"));
+      table.replaceChildren(head);
+      list.forEach((s, i) => {
+        const r = el("div", "monitor-session-row");
+        r.setAttribute("role", "group");
+        r.setAttribute("aria-label", `Session ${i + 1}`);
+        const name = el("input");
+        name.type = "text";
+        name.maxLength = MAX_NAME;
+        name.autocomplete = "off";
+        name.value = s.name;
+        name.setAttribute("aria-label", `Session ${i + 1} name`);
+        name.oninput = () => {
+          s.name = name.value;
+          refresh();
+        };
+        const start = el("span", "monitor-session-start");
+        const end = el("input");
+        end.type = "time";
+        end.value = s.cutoff;
+        end.setAttribute("aria-label", `Session ${i + 1} end time`);
+        end.oninput = end.onchange = () => {
+          s.cutoff = end.value;
+          say("");
+          refresh();
+        };
+        const x = button("×", "monitor-session-x", () => {
+          list.splice(i, 1);
+          say("");
+          draw();
+          (views[Math.min(i, views.length - 1)]?.x || add).focus();
+        });
+        views.push({ name, start, end, x });
+        const startCell = cell("Starts", start);
+        startCell.prepend(el("span", "monitor-sr", "Starts "));
+        r.append(cell("Session", name), startCell, cell("Ends (cutoff)", end), x);
+        table.append(r);
+      });
+      refresh();
+    }
+
+    const add = button("Add session", "btn btn-secondary btn-sm", () => {
+      list.push({ name: "", cutoff: "" });
+      say("");
+      draw();
+      views[views.length - 1].end.focus();
+    });
+    const preset = button("Use 1, 3, 6 and 8 PM", "btn btn-secondary btn-sm", () => {
+      list = PRESET.map((cutoff) => ({ name: "", cutoff }));
+      say("");
+      draw();
+    });
+    const tools = el("div", "monitor-cutoff-add");
+    tools.append(add, preset);
+
     const actions = el("div", "monitor-cutoff-actions");
-    const view = el("button", "btn btn-secondary", "View activity");
-    view.type = "button";
-    view.onclick = () => {
+    const view = button("View activity", "btn btn-secondary", () => {
       closeModal();
       $("monitorFGroup").value = group.id;
       refilter();
       $("monitorFGroup").focus();
-    };
+    });
     const save = el("button", "btn btn-primary", "Save");
     save.type = "submit";
     actions.append(view, save);
     form.onsubmit = async (e) => {
       e.preventDefault();
-      if (input.value && !list.includes(input.value) && !take()) return;
+      if (save.disabled) return;
+      const problem = checkSessions(list);
+      say(problem);
+      if (problem) {
+        const bad = list.findIndex((s, i) => !HHMM.test(s.cutoff) || list.findIndex((o) => o.cutoff === s.cutoff) < i);
+        views[bad]?.end.focus();
+        return;
+      }
       save.disabled = true;
       try {
-        const r = await call(`/groups/${encodeURIComponent(group.id)}/cutoffs`, { method: "PUT", body: { cutoffs: list } });
+        const sessions = list.map((s) => ({ name: s.name.trim(), cutoff: s.cutoff }));
+        const r = await call(`/groups/${encodeURIComponent(group.id)}/cutoffs`, { method: "PUT", body: { sessions } });
         const g = overview.groups.find((x) => x.id === group.id);
-        if (g) g.cutoffs = r.cutoffs;
+        if (g) Object.assign(g, { cutoffs: r.cutoffs, sessions: r.sessions });
         onGroups();
         if (mine === modalSeq) closeModal();
-        if (typeof showToast === "function") showToast(r.applied ? `Cutoffs saved and applied to ${r.applied} recent message${r.applied === 1 ? "" : "s"}` : "Cutoffs saved");
+        if (typeof showToast === "function") showToast(r.applied ? `Sessions saved and applied to ${r.applied} recent message${r.applied === 1 ? "" : "s"}` : "Sessions saved");
         refilter();
       } catch (e2) {
         say(e2 instanceof TypeError ? "Could not reach the server. Try again." : e2.message);
@@ -487,15 +592,15 @@
     draw();
     form.append(
       el("p", "monitor-conn-text", group.name),
-      el("p", "monitor-help", "Each message belongs to the next cutoff after it was sent. Messages sent after the last cutoff belong to the first one the next day."),
-      chips,
-      field,
+      el("p", "monitor-help", "A message stays in the session it was first sent in. Editing or deleting it after that session ends raises an alert. Each session starts when the previous one ends. All times are IST."),
+      table,
+      tools,
       err,
-      el("p", "monitor-help", group.cutoffs.length ? "Changes apply to messages captured from now on. Earlier messages keep their cutoff." : "These times also apply to messages from the last 3 days that had no cutoff."),
+      el("p", "monitor-help", group.cutoffs.length ? "Changes apply to messages captured from now on. Earlier messages keep their session." : "These sessions also apply to messages from the last 3 days that had none."),
       actions
     );
     $("monitorDetailBody").replaceChildren(form);
-    input.focus();
+    (views[0]?.name || add).focus();
   }
 
   document.addEventListener("click", (e) => {
@@ -503,6 +608,15 @@
     const item = e.target.closest?.("#monitorActivityList [data-id]");
     if (item) return showHistory(item.dataset.id, item);
     if (e.target.closest?.("#monitorMore")) return more();
+    if (e.target.closest?.("#monitorAlertBtn")) {
+      const box = $("monitorFAfter");
+      box.checked = !box.checked;
+      if (box.checked) $("monitorFType").value = "";
+      $("monitorAlertBtn").textContent = box.checked ? "Show all activity" : "View alerts";
+      refilter();
+      if (box.checked) $("monitorActivityList").scrollIntoView({ block: "start" });
+      return;
+    }
     if (e.target.closest?.("#monitorFClear")) {
       for (const id of ["monitorFGroup", "monitorFDate", "monitorFSender", "monitorFType"]) $(id).value = "";
       $("monitorFAfter").checked = false;
@@ -551,5 +665,6 @@
     onGroups: (fn) => (onGroups = fn),
     showCutoffs,
     fmtCutoff,
+    sessionSummary,
   };
 })();

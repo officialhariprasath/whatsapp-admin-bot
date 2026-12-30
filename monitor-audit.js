@@ -10,6 +10,7 @@ const FUTURE_SLACK_MS = 5 * 60000;
 const ORDER_SLACK_MS = 60000;
 const BACKFILL_MS = 3 * DAY_MS;
 const MAX_CUTOFFS = 24;
+const MAX_SESSION_NAME = 40;
 const LOCK = 7340211;
 const TYPES = ["message", "edit", "delete", "unreadable"];
 
@@ -23,6 +24,28 @@ function parseCutoffs(input) {
   }
   return [...new Set(input)].sort();
 }
+
+/** Sessions run back to back, so each one is defined by its end time and an optional name. */
+function parseSessions(input) {
+  if (!Array.isArray(input)) throw fail(400, "Send a list of sessions.");
+  if (input.length > MAX_CUTOFFS) throw fail(400, `A group can have at most ${MAX_CUTOFFS} sessions.`);
+  const seen = new Set();
+  const out = input.map((s) => {
+    if (!s || typeof s !== "object") throw fail(400, "Each session needs an end time.");
+    const [cutoff] = parseCutoffs([s.cutoff]);
+    if (seen.has(cutoff)) throw fail(400, `Two sessions end at ${cutoff}. Give each session its own end time.`);
+    seen.add(cutoff);
+    if (s.name !== undefined && s.name !== null && typeof s.name !== "string") throw fail(400, "Enter the session name as text.");
+    const name = (s.name || "").replace(/[\u0000-\u001f\u007f]/g, " ").replace(/\s+/g, " ").trim().toWellFormed();
+    if (name.length > MAX_SESSION_NAME) throw fail(400, `Session names can have at most ${MAX_SESSION_NAME} characters.`);
+    return { name, cutoff };
+  });
+  return out.sort((a, b) => (a.cutoff < b.cutoff ? -1 : 1));
+}
+
+const sessionsOf = (cutoffs, names) => cutoffs.map((cutoff) => ({ name: names?.[cutoff] || "", cutoff }));
+/** The name of the session that ends at `cutoffAt`. */
+const sessionName = (cutoffAt, names) => (cutoffAt ? names?.[new Date(cutoffAt + OFFSET_MS).toISOString().slice(11, 16)] || null : null);
 
 /** The first cutoff strictly after `at`, rolling over to the next day. */
 function nextCutoff(at, cutoffs) {
@@ -109,6 +132,8 @@ CREATE TABLE IF NOT EXISTS message_monitor_events (
   by_admin BOOLEAN NOT NULL DEFAULT FALSE,
   UNIQUE (group_id, type, event_id)
 );
+ALTER TABLE message_monitor_groups ADD COLUMN IF NOT EXISTS session_names JSONB NOT NULL DEFAULT '{}';
+ALTER TABLE message_monitor_events ADD COLUMN IF NOT EXISTS session_name TEXT;
 CREATE INDEX IF NOT EXISTS message_monitor_events_thread ON message_monitor_events (group_id, target_id);
 CREATE INDEX IF NOT EXISTS message_monitor_events_feed ON message_monitor_events (sort_at DESC, id DESC) WHERE NOT hidden;
 CREATE INDEX IF NOT EXISTS message_monitor_events_group_feed ON message_monitor_events (group_id, sort_at DESC, id DESC) WHERE NOT hidden;
@@ -154,9 +179,9 @@ const COLS = {
   sender_phone: "text", sender_name: "text", from_me: "boolean", target_sender: "text", target_sender_alt: "text",
   kind: "text", content: "text", note: "text", event_at: "timestamptz", received_at: "timestamptz", sort_at: "timestamptz",
   offline: "boolean", linked: "boolean", hidden: "boolean", recovered: "text", previous: "text", cutoff_at: "timestamptz",
-  timing: "text", by_admin: "boolean",
+  timing: "text", by_admin: "boolean", session_name: "text",
 };
-const DERIVED = ["linked", "hidden", "recovered", "previous", "cutoff_at", "timing", "by_admin"];
+const DERIVED = ["linked", "hidden", "recovered", "previous", "cutoff_at", "timing", "by_admin", "session_name"];
 const NAMES = Object.keys(COLS);
 const INSERT = `INSERT INTO message_monitor_events (${NAMES.join(",")})
   SELECT ${NAMES.join(",")} FROM jsonb_to_recordset($1::jsonb) AS r(${NAMES.map((c) => `${c} ${COLS[c]}`).join(",")})
@@ -199,6 +224,7 @@ function judge(thread, cutoffs, fresh) {
     if (!r.linked || fresh.has(r)) {
       r.linked = true;
       r.cutoff_at = orig.cutoff_at;
+      r.session_name = orig.session_name ?? null;
       r.timing = classify({ at: r.event_at, receivedAt: r.received_at, cutoffAt: orig.cutoff_at, sentAt: orig.sent, hasCutoffs: cutoffs.length > 0 });
     }
     r.previous = current;
@@ -299,8 +325,9 @@ function createMonitorAudit(pool, { now = Date.now } = {}) {
     return serial(async (c) => {
       const groupIds = [...new Set(list.map((e) => e.groupId))];
       await c.query("INSERT INTO message_monitor_groups (id) SELECT unnest($1::text[]) ON CONFLICT DO NOTHING", [groupIds]);
-      const { rows: groups } = await c.query("SELECT id, cutoffs FROM message_monitor_groups WHERE id = ANY($1)", [groupIds]);
+      const { rows: groups } = await c.query("SELECT id, cutoffs, session_names FROM message_monitor_groups WHERE id = ANY($1)", [groupIds]);
       const cutoffs = new Map(groups.map((g) => [g.id, g.cutoffs]));
+      const names = new Map(groups.map((g) => [g.id, g.session_names]));
 
       const pairs = new Map();
       for (const e of list) {
@@ -357,6 +384,7 @@ function createMonitorAudit(pool, { now = Date.now } = {}) {
         const at = Number.isFinite(e.at) && e.at > 0 && e.at < 8.64e15 ? e.at : null;
         const good = plausible(at, received) ? at : null;
         const cuts = cutoffs.get(e.groupId) || [];
+        const cutoffAt = e.type === "message" ? nextCutoff(good, cuts) : null;
         const r = {
           group_id: e.groupId,
           type: e.type,
@@ -380,7 +408,8 @@ function createMonitorAudit(pool, { now = Date.now } = {}) {
           hidden: false,
           recovered: null,
           previous: null,
-          cutoff_at: e.type === "message" ? nextCutoff(good, cuts) : null,
+          cutoff_at: cutoffAt,
+          session_name: sessionName(cutoffAt, names.get(e.groupId)),
           timing: change ? "unknown" : e.type === "message" && !good && cuts.length ? "unknown" : null,
           by_admin: e.type === "delete" && sameSender([e.senderId, e.senderAlt], [e.targetSender, e.targetSenderAlt]) === false,
           sent: good,
@@ -433,11 +462,22 @@ function createMonitorAudit(pool, { now = Date.now } = {}) {
    * that were captured while the group had no cutoff get one too.
    */
   function setCutoffs(groupId, input) {
-    const cuts = parseCutoffs(input);
+    return saveCutoffs(groupId, parseCutoffs(input), null);
+  }
+
+  function setSessions(groupId, input) {
+    const list = parseSessions(input);
+    return saveCutoffs(groupId, list.map((s) => s.cutoff), Object.fromEntries(list.map((s) => [s.cutoff, s.name])));
+  }
+
+  function saveCutoffs(groupId, cuts, given) {
     return serial(async (c) => {
-      const { rows } = await c.query("SELECT cutoffs FROM message_monitor_groups WHERE id = $1", [groupId]);
+      const { rows } = await c.query("SELECT cutoffs, session_names FROM message_monitor_groups WHERE id = $1", [groupId]);
       if (!rows[0]) throw fail(404, "Group not found.");
-      await c.query("UPDATE message_monitor_groups SET cutoffs = $2, cutoffs_updated_at = NOW() WHERE id = $1", [groupId, cuts]);
+      // Plain cutoff lists keep the names of the times that remain.
+      const source = given || rows[0].session_names || {};
+      const names = Object.fromEntries(cuts.filter((t) => source[t]).map((t) => [t, source[t]]));
+      await c.query("UPDATE message_monitor_groups SET cutoffs = $2, session_names = $3::jsonb, cutoffs_updated_at = NOW() WHERE id = $1", [groupId, cuts, JSON.stringify(names)]);
       let applied = 0;
       if (cuts.length && !rows[0].cutoffs.length) {
         const { rows: open } = await c.query(
@@ -448,13 +488,14 @@ function createMonitorAudit(pool, { now = Date.now } = {}) {
         for (const t of threads.values()) {
           const orig = t.find((r) => r.type === "message");
           orig.cutoff_at = nextCutoff(orig.sent, cuts);
+          orig.session_name = sessionName(orig.cutoff_at, names);
           if (orig.cutoff_at) applied += 1;
           else orig.timing = "unknown";
           judge(t, cuts, new Set(t));
         }
         await save(c, threads);
       }
-      return { id: groupId, cutoffs: cuts, applied };
+      return { id: groupId, cutoffs: cuts, sessions: sessionsOf(cuts, names), applied };
     });
   }
 
@@ -501,6 +542,7 @@ function createMonitorAudit(pool, { now = Date.now } = {}) {
     at: iso(ms(r.event_at)),
     receivedAt: iso(ms(r.received_at)),
     cutoffAt: iso(ms(r.cutoff_at)),
+    session: r.session_name || null,
     timing: r.timing,
     byAdmin: r.by_admin,
     offline: r.offline,
@@ -611,7 +653,7 @@ function createMonitorAudit(pool, { now = Date.now } = {}) {
     await init();
     const [groups, gaps] = await Promise.all([
       pool.query(
-        `SELECT id, name, members, active, cutoffs FROM message_monitor_groups g
+        `SELECT id, name, members, active, cutoffs, session_names FROM message_monitor_groups g
          WHERE active OR cardinality(cutoffs) > 0 OR EXISTS (SELECT 1 FROM message_monitor_events e WHERE e.group_id = g.id)
          ORDER BY active DESC, LOWER(COALESCE(name, 'zzz')), id`
       ),
@@ -619,12 +661,12 @@ function createMonitorAudit(pool, { now = Date.now } = {}) {
     ]);
     return {
       timezone: TZ,
-      groups: groups.rows.map((g) => ({ ...g, name: g.name || "Unknown group" })),
+      groups: groups.rows.map(({ session_names, ...g }) => ({ ...g, name: g.name || "Unknown group", sessions: sessionsOf(g.cutoffs, session_names) })),
       gaps: gaps.rows.map((g) => ({ id: String(g.id), startedAt: iso(ms(g.started_at)), endedAt: iso(ms(g.ended_at)), reason: g.reason })),
     };
   }
 
-  return { init, ingest, lookup, syncGroups, setCutoffs, link, activity, history, overview, drain: () => queue };
+  return { init, ingest, lookup, syncGroups, setCutoffs, setSessions, link, activity, history, overview, drain: () => queue };
 }
 
-module.exports = { createMonitorAudit, nextCutoff, classify, parseCutoffs, sameSender };
+module.exports = { createMonitorAudit, nextCutoff, classify, parseCutoffs, parseSessions, sameSender };

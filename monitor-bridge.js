@@ -344,7 +344,9 @@ function createMonitorBridge({ env = process.env, dir = MONITOR_DIR, fetchImpl =
     route("get", "/overview", () => audit.overview());
     route("get", "/activity", (req) => audit.activity(req.query));
     route("get", "/activity/:id", (req) => audit.history(req.params.id));
-    route("put", "/groups/:id/cutoffs", (req) => audit.setCutoffs(req.params.id, req.body?.cutoffs));
+    route("put", "/groups/:id/cutoffs", (req) =>
+      req.body?.sessions !== undefined ? audit.setSessions(req.params.id, req.body.sessions) : audit.setCutoffs(req.params.id, req.body?.cutoffs)
+    );
   }
 
   function mount(app, ...middleware) {

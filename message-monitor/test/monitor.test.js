@@ -277,3 +277,85 @@ test("control API requires the token", async () => {
     server.close();
   }
 });
+
+test("loading groups does not trigger another load", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const seen = [];
+  const { conn, socks, pair } = setup({ observe: { groups: (g) => seen.push(g.map((x) => x.name)) } });
+  await pair();
+  const sock = socks.at(-1);
+  let calls = 0;
+  sock.groupFetchAllParticipating = async () => {
+    calls += 1;
+    const map = { a: { id: "a@g.us", subject: "Alpha", size: 5 }, b: { id: "b@g.us", subject: "Beta", size: 2 } };
+    sock.ev.emit("groups.update", Object.values(map)); // Baileys does this on every fetch
+    return map;
+  };
+  sock.ev.emit("group-participants.update", {});
+  for (let i = 0; i < 5; i += 1) {
+    t.mock.timers.tick(5000);
+    await tick();
+  }
+  assert.equal(calls, 1);
+  sock.ev.emit("groups.update", [{ id: "a@g.us", subject: "Zeta" }, { id: "zz@g.us", subject: "Other" }]);
+  t.mock.timers.tick(5000);
+  await tick();
+  assert.equal(calls, 1);
+  assert.deepEqual(conn.snapshot().groups.map((g) => g.name), ["Beta", "Zeta"]);
+  assert.deepEqual(seen.at(-1), ["Beta", "Zeta"]);
+});
+
+test("a failed group load is retried and the error clears", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { conn, socks, pair } = setup();
+  await pair();
+  const sock = socks.at(-1);
+  const ok = sock.groupFetchAllParticipating;
+  let calls = 0;
+  sock.groupFetchAllParticipating = async () => {
+    calls += 1;
+    if (calls < 3) throw new Error("rate-overlimit");
+    return ok();
+  };
+  sock.ev.emit("group-participants.update", {});
+  t.mock.timers.tick(3000);
+  await tick();
+  assert.ok(conn.snapshot().groupsError);
+  assert.equal(conn.snapshot().groups.length, 2);
+  for (let i = 0; i < 4; i += 1) {
+    t.mock.timers.tick(300000);
+    await tick();
+  }
+  assert.equal(calls, 3);
+  assert.equal(conn.snapshot().groupsError, null);
+});
+
+test("group retries stop after repeated failures and on disconnect", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { conn, socks, emit, pair } = setup();
+  await pair();
+  let calls = 0;
+  socks.at(-1).groupFetchAllParticipating = async () => {
+    calls += 1;
+    throw new Error("down");
+  };
+  socks.at(-1).ev.emit("group-participants.update", {});
+  for (let i = 0; i < 20; i += 1) {
+    t.mock.timers.tick(600000);
+    await tick();
+  }
+  assert.ok(calls > 1 && calls <= 8, `calls: ${calls}`);
+  assert.match(conn.snapshot().groupsError, /Try refreshing/);
+  const settled = calls;
+  socks.at(-1).ev.emit("group-participants.update", {});
+  t.mock.timers.tick(5000);
+  await tick();
+  assert.equal(calls, settled);
+  await emit({ connection: "open" });
+  const before = calls;
+  await emit(closed(428, "transport"));
+  t.mock.timers.tick(600000);
+  await tick();
+  assert.equal(calls, before);
+  await conn.stop();
+});

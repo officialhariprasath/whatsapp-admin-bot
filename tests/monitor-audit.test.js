@@ -103,3 +103,35 @@ test("activity page helpers", () => {
   const merged = ui.mergeGroups([{ id: "a", name: "New" }, { id: "c" }], [{ id: "a", name: "Old", cutoffs: ["10:00"], active: true }, { id: "b", active: true, cutoffs: [] }], true);
   assert.deepEqual(merged.map((g) => [g.id, g.active, g.saved, g.cutoffs.length]), [["a", true, true, 1], ["c", true, false, 0], ["b", false, true, 0]]);
 });
+
+test("sessions are validated and sorted", () => {
+  const { parseSessions } = require("../monitor-audit");
+  assert.deepEqual(parseSessions([{ name: " Evening ", cutoff: "18:00" }, { name: "", cutoff: "13:00" }]), [
+    { name: "", cutoff: "13:00" },
+    { name: "Evening", cutoff: "18:00" },
+  ]);
+  for (const bad of [null, [null], [{ cutoff: "9:00" }], [{ cutoff: "13:00" }, { cutoff: "13:00" }], [{ name: "x".repeat(41), cutoff: "13:00" }], [{ name: 5, cutoff: "13:00" }]]) {
+    assert.throws(() => parseSessions(bad));
+  }
+});
+
+test("session table helpers", () => {
+  const rows = ui.sessionRows(["18:00", "13:00", "15:00"]);
+  assert.deepEqual(rows, [
+    { cutoff: "13:00", start: "6:00 PM (previous day)" },
+    { cutoff: "15:00", start: "1:00 PM" },
+    { cutoff: "18:00", start: "3:00 PM" },
+  ]);
+  assert.deepEqual(ui.sessionRows(["22:52"]), [{ cutoff: "22:52", start: "10:52 PM (previous day)" }]);
+  assert.equal(ui.defaultSessionName("13:00"), "1 PM");
+  assert.equal(ui.defaultSessionName("13:30"), "1:30 PM");
+  assert.equal(ui.sessionLabel({ session: "Evening", cutoffAt: "2026-12-20T12:30:00Z" }), "Evening");
+  assert.equal(ui.sessionLabel({ session: null, cutoffAt: "2026-12-20T09:30:00Z" }), "3 PM");
+  assert.equal(ui.sessionLabel({ cutoffAt: null }), "");
+  assert.equal(ui.checkSessions([{ name: "A", cutoff: "13:00" }]), "");
+  assert.match(ui.checkSessions([{ name: "A", cutoff: "" }]), /end time/);
+  assert.match(ui.checkSessions([{ cutoff: "13:00" }, { cutoff: "13:00" }]), /1:00 PM/);
+  assert.equal(ui.alertText(0), "");
+  assert.match(ui.alertText(1), /^1 change was made after/);
+  assert.match(ui.alertText(3), /^3 changes were made after/);
+});

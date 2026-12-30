@@ -596,6 +596,11 @@
 
       <!-- Message Monitor Tab (admin): separate service, independent of BillMaster groups -->
       <section id="tab-msgmonitor" class="tab js-admin-only">
+        <div class="monitor-alert" id="monitorAlert" hidden>
+          <i class="fa-solid fa-triangle-exclamation" aria-hidden="true"></i>
+          <p id="monitorAlertText" role="status"></p>
+          <button type="button" class="btn btn-sm" id="monitorAlertBtn">View alerts</button>
+        </div>
         <div class="stats-grid">
           <div class="stat-card">
             <div class="stat-icon bg-blue"><i class="fa-solid fa-comments" aria-hidden="true"></i></div>
@@ -665,7 +670,7 @@
               <h3><i class="fa-solid fa-comments" aria-hidden="true"></i> WhatsApp groups</h3>
               <button type="button" class="btn btn-secondary btn-sm" id="monitorRefresh" hidden><i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i> Refresh</button>
             </div>
-            <p class="monitor-help monitor-pad" id="monitorGroupHint" hidden>Every group is monitored. Select a group to set its cutoff times.</p>
+            <p class="monitor-help monitor-pad" id="monitorGroupHint" hidden>Every group is monitored. Select a group to set its sessions.</p>
             <p class="monitor-note monitor-group-note" id="monitorGroupNote" role="alert" hidden></p>
             <div class="empty-state monitor-empty" id="monitorGroupList">
               <i class="fa-solid fa-link-slash" aria-hidden="true"></i>

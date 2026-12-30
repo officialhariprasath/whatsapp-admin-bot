@@ -8,6 +8,7 @@ import QRCode from "qrcode";
 import { openMemoryStore } from "./memory-store.js";
 import { createConnection, isLinked } from "./connection.js";
 import { createCipher, loadOrCreateSecret } from "./secrets.js";
+import { createRecorder } from "./recorder.js";
 import { createHandler } from "./server.js";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -15,6 +16,8 @@ const dataDir = process.env.MONITOR_DATA_DIR || path.join(root, "session");
 const port = Number(process.env.MONITOR_PORT) || 3105;
 // Hosted mode: BillMaster starts this process and keeps the session in its database.
 const hosted = process.env.MONITOR_STORE === "ipc" && typeof process.send === "function";
+// Attached mode: BillMaster owns this process and stores captured messages.
+const attached = hosted || (process.env.MONITOR_CAPTURE === "ipc" && typeof process.send === "function");
 if (!hosted) fs.mkdirSync(dataDir, { recursive: true });
 
 const send = (msg) => process.connected && process.send(msg);
@@ -46,9 +49,11 @@ server.on("error", (err) => {
 
 server.listen(port, "127.0.0.1", async () => {
   const store = await openStore(createCipher(sessionKey));
+  const recorder = attached ? createRecorder({ send, log }) : null;
   const connection = createConnection({
     store,
     log,
+    observe: recorder?.observe,
     replacedRetries: hosted ? 3 : 0,
     renderQr: (text) => QRCode.toDataURL(text, { width: 280, margin: 2, errorCorrectionLevel: "L" }),
     makeSocket: ({ creds, keys }, { pairing } = {}) =>
@@ -70,15 +75,18 @@ server.listen(port, "127.0.0.1", async () => {
   handler = createHandler({ connection, token });
   log(`listening on 127.0.0.1:${port}`);
   const shutdown = async () => {
+    setTimeout(() => process.exit(0), 5000).unref();
     await connection.stop().catch(() => {});
+    await recorder?.idle();
     store.flush?.();
-    process.exit(0);
+    if (process.connected) process.send({ type: "bye" }, () => process.exit(0));
+    else process.exit(0);
   };
   process.on("SIGINT", shutdown);
   process.on("SIGTERM", shutdown);
-  if (hosted) {
+  if (attached) {
     process.on("disconnect", shutdown);
-    process.on("message", (msg) => msg?.type === "stop" && shutdown());
+    process.on("message", (msg) => (msg?.type === "stop" ? shutdown() : recorder.receive(msg)));
   }
   connection.resume().catch((err) => log(`resume failed: ${err.message}`));
 });

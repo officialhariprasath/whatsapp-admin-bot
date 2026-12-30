@@ -22,8 +22,9 @@ function createMonitorStore(pool, { owner = crypto.randomUUID() } = {}) {
         slot INTEGER PRIMARY KEY,
         owner TEXT NOT NULL
       )`);
+      await pool.query("ALTER TABLE message_monitor_owner ADD COLUMN IF NOT EXISTS seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW()");
       await pool.query(
-        "INSERT INTO message_monitor_owner (slot, owner) VALUES (1, $1) ON CONFLICT (slot) DO UPDATE SET owner = EXCLUDED.owner",
+        "INSERT INTO message_monitor_owner (slot, owner) VALUES (1, $1) ON CONFLICT (slot) DO UPDATE SET owner = EXCLUDED.owner, seen_at = NOW()",
         [owner]
       );
       await pool.query("DELETE FROM message_monitor_auth WHERE type = 'message-secret' AND updated_at < NOW() - INTERVAL '30 days'");
@@ -38,6 +39,21 @@ function createMonitorStore(pool, { owner = crypto.randomUUID() } = {}) {
     await init();
     const { rows } = await pool.query("SELECT owner FROM message_monitor_owner WHERE slot = 1");
     return rows[0]?.owner === owner;
+  }
+
+  async function heartbeat() {
+    await init();
+    const { rowCount } = await pool.query("UPDATE message_monitor_owner SET seen_at = NOW() WHERE slot = 1 AND owner = $1", [owner]);
+    return rowCount > 0;
+  }
+
+  /** Takes ownership back once the current owner has stopped reporting. */
+  async function reclaim() {
+    const { rowCount } = await pool.query(
+      "UPDATE message_monitor_owner SET owner = $1, seen_at = NOW() WHERE slot = 1 AND seen_at < NOW() - INTERVAL '90 seconds'",
+      [owner]
+    );
+    return rowCount > 0;
   }
 
   async function hasSession() {
@@ -56,6 +72,8 @@ function createMonitorStore(pool, { owner = crypto.randomUUID() } = {}) {
   async function apply({ wipe, rows }) {
     await init();
     const client = await pool.connect();
+    const lost = () => {}; // the running query reports the failure
+    client.on("error", lost);
     try {
       await client.query("BEGIN");
       const own = await client.query("SELECT owner FROM message_monitor_owner WHERE slot = 1 FOR UPDATE");
@@ -86,6 +104,7 @@ function createMonitorStore(pool, { owner = crypto.randomUUID() } = {}) {
       await client.query("ROLLBACK").catch(() => {});
       throw err;
     } finally {
+      client.removeListener("error", lost);
       client.release();
     }
   }
@@ -97,8 +116,9 @@ function createMonitorStore(pool, { owner = crypto.randomUUID() } = {}) {
         try {
           return await apply(batch);
         } catch (err) {
-          if (attempt >= 4) throw err;
-          await new Promise((r) => setTimeout(r, 500 * attempt));
+          // Ride out a short database outage so captured messages are not lost with the process.
+          if (attempt >= 20) throw err;
+          await new Promise((r) => setTimeout(r, Math.min(500 * attempt, 5000)));
         }
       }
     });
@@ -106,7 +126,7 @@ function createMonitorStore(pool, { owner = crypto.randomUUID() } = {}) {
     return run;
   }
 
-  return { isOwner, hasSession, load, save, drain: () => queue };
+  return { isOwner, heartbeat, reclaim, hasSession, load, save, drain: () => queue };
 }
 
 /** Uses MONITOR_SESSION_KEY when given, otherwise derives a key from the database credentials. */

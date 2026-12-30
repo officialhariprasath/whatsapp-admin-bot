@@ -615,12 +615,57 @@
           </div>
         </div>
 
-        <div class="analytics-grid">
+        <div class="monitor-layout">
+          <div class="card monitor-activity-card">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-list-ul" aria-hidden="true"></i> Message activity</h3>
+              <span class="monitor-help" id="monitorFlagCount" aria-live="polite"></span>
+            </div>
+            <form class="monitor-filters" id="monitorFilters" role="search" aria-label="Filter message activity">
+              <div class="form-group">
+                <label for="monitorFGroup">Group</label>
+                <select id="monitorFGroup"><option value="">All groups</option></select>
+              </div>
+              <div class="form-group">
+                <label for="monitorFDate">Date</label>
+                <input type="date" id="monitorFDate">
+              </div>
+              <div class="form-group">
+                <label for="monitorFSender">Sender</label>
+                <input type="text" id="monitorFSender" maxlength="100" placeholder="Name or number" autocomplete="off">
+              </div>
+              <div class="form-group">
+                <label for="monitorFType">Type</label>
+                <select id="monitorFType">
+                  <option value="">All activity</option>
+                  <option value="changes">All changes</option>
+                  <option value="message">New messages</option>
+                  <option value="edit">Edits</option>
+                  <option value="delete">Deletions</option>
+                  <option value="unreadable">Unreadable</option>
+                </select>
+              </div>
+              <div class="monitor-filter-row">
+                <label class="monitor-check"><input type="checkbox" id="monitorFAfter"> Only changes after cutoff</label>
+                <button type="button" class="btn btn-secondary btn-sm" id="monitorFClear">Show all</button>
+              </div>
+            </form>
+            <p class="monitor-note monitor-group-note" id="monitorActivityNote" role="alert" hidden></p>
+            <div class="empty-state monitor-empty" id="monitorActivityList">
+              <i class="fa-solid fa-inbox" aria-hidden="true"></i>
+              <p>Loading message activity…</p>
+            </div>
+            <div class="monitor-more" id="monitorMoreBox" hidden>
+              <button type="button" class="btn btn-secondary btn-sm" id="monitorMore">Load more</button>
+            </div>
+          </div>
+          <div class="monitor-side">
           <div class="card">
             <div class="card-header">
               <h3><i class="fa-solid fa-comments" aria-hidden="true"></i> WhatsApp groups</h3>
               <button type="button" class="btn btn-secondary btn-sm" id="monitorRefresh" hidden><i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i> Refresh</button>
             </div>
+            <p class="monitor-help monitor-pad" id="monitorGroupHint" hidden>Every group is monitored. Select a group to set its cutoff times.</p>
             <p class="monitor-note monitor-group-note" id="monitorGroupNote" role="alert" hidden></p>
             <div class="empty-state monitor-empty" id="monitorGroupList">
               <i class="fa-solid fa-link-slash" aria-hidden="true"></i>
@@ -629,12 +674,11 @@
           </div>
           <div class="card">
             <div class="card-header">
-              <h3><i class="fa-solid fa-list-ul" aria-hidden="true"></i> Recent message activity</h3>
+              <h3><i class="fa-solid fa-plug-circle-xmark" aria-hidden="true"></i> Disconnections</h3>
             </div>
-            <div class="empty-state monitor-empty" id="monitorActivityList">
-              <i class="fa-solid fa-inbox" aria-hidden="true"></i>
-              <p>Message capture is not switched on yet. Once it is, new, edited and deleted messages will show up here.</p>
-            </div>
+            <p class="monitor-help monitor-pad">Messages from these times may be missing. WhatsApp often delivers them after reconnecting, but that is not guaranteed.</p>
+            <div id="monitorGapList"><p class="monitor-help monitor-pad">No disconnections recorded.</p></div>
+          </div>
           </div>
         </div>
       </section>
@@ -836,6 +880,16 @@
   </div>
 
   <!-- Add Group Modal -->
+  <div class="modal" id="monitorDetailModal" role="dialog" aria-modal="true" aria-labelledby="monitorDetailTitle">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3 id="monitorDetailTitle">Message history</h3>
+        <button type="button" class="close-btn" id="monitorDetailClose" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body" id="monitorDetailBody"></div>
+    </div>
+  </div>
+
   <div class="modal" id="monitorModal" role="dialog" aria-modal="true" aria-labelledby="monitorModalTitle">
     <div class="modal-content">
       <div class="modal-header">
@@ -1053,6 +1107,7 @@
   <script src="/assign-ui.js"></script>
   <script src="/rates-ui.js"></script>
   <script src="/people-ui.js"></script>
+  <script src="/monitor-activity.js"></script>
   <script src="/monitor-ui.js"></script>
   <script src="/parseflow-ui.js"></script>
   <script src="/app.js"></script>

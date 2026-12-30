@@ -135,16 +135,52 @@
     state = next;
     if (state.pairingPhone) method = "phone";
     else if (qrPending()) method = "qr";
+    if (was !== "loading" && was !== state.status && ["connected", "disconnected"].includes(state.status)) {
+      setTimeout(() => visible() && window.monitorActivity.load(true), 1500);
+    }
     if (state.status === "connected" && ["qr", "pairing", "linking"].includes(was) && isOpen()) {
       hideModal();
       if (typeof showToast === "function") showToast("WhatsApp connected");
     }
   }
 
+  function groupRow(g) {
+    const li = document.createElement("li");
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = "monitor-group";
+    b.dataset.group = g.id;
+    const name = document.createElement("span");
+    name.className = "monitor-group-name";
+    name.textContent = g.name;
+    const count = document.createElement("small");
+    count.textContent = g.active ? `${g.members} member${g.members === 1 ? "" : "s"}` : "No longer in this group";
+    const cuts = document.createElement("span");
+    cuts.className = "monitor-group-cuts";
+    if (g.cutoffs.length) cuts.textContent = `Cutoff ${g.cutoffs.map(window.monitorActivity.fmtCutoff).join(", ")}`;
+    else {
+      cuts.textContent = "Set cutoff";
+      cuts.dataset.empty = "1";
+    }
+    b.append(name, count, cuts);
+    b.addEventListener("click", () => {
+      if (g.saved) window.monitorActivity.showCutoffs(g, b);
+      else window.monitorActivity.load().then(() => {
+        const fresh = window.monitorActivity.groups([g], true).find((x) => x.id === g.id);
+        if (fresh?.saved) window.monitorActivity.showCutoffs(fresh, b);
+        else if (typeof showToast === "function") showToast("This group is still being saved. Try again in a moment.", "error");
+      });
+    });
+    li.append(b);
+    return li;
+  }
+
   function renderGroups() {
     const linked = state.status === "connected" || state.status === "reconnecting";
-    const groups = linked ? state.groups || [] : [];
-    $("monitorStatGroups").textContent = groups.length;
+    const live = linked ? state.groups || [] : [];
+    const groups = state.status === "unavailable" ? [] : window.monitorActivity.groups(live, linked && state.groupsLoaded);
+    $("monitorStatGroups").textContent = groups.filter((g) => g.active).length;
+    $("monitorGroupHint").hidden = !groups.length;
     $("monitorRefresh").hidden = state.status !== "connected";
     $("monitorRefresh").disabled = pending;
     let idle = "No groups yet. They will appear here once the monitoring number is linked.";
@@ -154,20 +190,14 @@
     if (key === groupsKey) return;
     groupsKey = key;
     const box = $("monitorGroupList");
+    const focused = box.contains(document.activeElement) ? document.activeElement.dataset.group : null;
     box.replaceChildren();
     if (groups.length) {
       box.className = "monitor-groups";
       const ul = document.createElement("ul");
-      for (const g of groups) {
-        const li = document.createElement("li");
-        const name = document.createElement("span");
-        name.textContent = g.name;
-        const count = document.createElement("small");
-        count.textContent = `${g.members} member${g.members === 1 ? "" : "s"}`;
-        li.append(name, count);
-        ul.append(li);
-      }
+      ul.append(...groups.map(groupRow));
       box.append(ul);
+      if (focused) [...ul.querySelectorAll("button")].find((b) => b.dataset.group === focused)?.focus({ preventScroll: true });
       return;
     }
     box.className = "empty-state monitor-empty";
@@ -204,7 +234,10 @@
     const note = actionError || state.message || "";
     if ($("monitorNote").textContent !== note) $("monitorNote").textContent = note;
     $("monitorNote").hidden = !note;
-    const groupNote = (state.groups?.length && state.groupsError) || "";
+    const stored = state.status !== "unavailable" && window.monitorActivity.groups([], false).length > 0;
+    let groupNote = (state.groups?.length && state.groupsError) || "";
+    if (stored && state.status === "offline") groupNote = describe(state).text;
+    else if (stored && state.status === "disconnected") groupNote = state.message || "WhatsApp is not connected, so new messages are not being captured.";
     $("monitorGroupNote").textContent = groupNote;
     $("monitorGroupNote").hidden = !groupNote;
 
@@ -409,8 +442,9 @@
     if (!document.hidden) refresh();
   });
 
-  window.loadMonitorPage = function () {
+  window.monitorActivity.onGroups(render);
+  window.loadMonitorPage = function (background = false) {
     render();
-    return refresh();
+    return Promise.all([refresh(), window.monitorActivity.load(background === true)]);
   };
 })();

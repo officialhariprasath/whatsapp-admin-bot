@@ -3512,6 +3512,10 @@ if (process.env.WHATSAPP_STUB === "1") {
 
 const monitorBridge = createMonitorBridge({ pool: db.pool });
 monitorBridge.mount(app, resolveUser, requireAdmin, denyImpersonation);
+process.once("SIGTERM", () => {
+  if (!monitorBridge.active()) process.exit(143);
+  monitorBridge.stop().finally(() => process.exit(0));
+});
 
 // Global JSON error handler (prevents HTML stack traces on malformed JSON or oversized bodies)
 app.use((err, _req, res, _next) => {

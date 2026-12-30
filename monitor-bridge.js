@@ -7,6 +7,7 @@ const fs = require("fs");
 const path = require("path");
 const { spawn } = require("child_process");
 const { createMonitorStore, monitorSessionKey } = require("./monitor-store");
+const { createMonitorAudit } = require("./monitor-audit");
 
 const MONITOR_DIR = path.join(__dirname, "message-monitor");
 const ROUTES = [
@@ -26,7 +27,84 @@ function nodeSupported(version, useDb) {
   return major > 22 || (major === 22 && minor >= 13);
 }
 
-function createMonitorBridge({ env = process.env, dir = MONITOR_DIR, fetchImpl = fetch, launch, pool, store, nodeVersion = process.versions.node } = {}) {
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const MAX_BACKLOG = 50000;
+
+/** Writes what the monitor process reports into the audit tables, in order, retrying while the database is down. */
+function createAuditWriter(audit, { retryMs = 1000, batchSize = 200, owns = async () => true } = {}) {
+  const backlog = [];
+  let running = null;
+
+  async function persist(fn) {
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await fn();
+      } catch (err) {
+        // Bad data, missing tables or refused statements will not succeed on retry.
+        if (/^(2[23]|42|54|P0)/.test(err.code || "")) throw err;
+        if (attempt % 10 === 0) console.error("Message monitor audit:", err.message);
+        await sleep(Math.min(retryMs * 2 ** Math.min(attempt, 5), 30000));
+      }
+    }
+  }
+
+  async function write(events) {
+    try {
+      await persist(() => audit.ingest(events));
+    } catch (err) {
+      if (!/^2[23]/.test(err.code || "")) return console.error(`Message monitor dropped ${events.length} events:`, err.message);
+      if (events.length === 1) return console.error("Message monitor dropped an event:", err.message);
+      for (const e of events) await write([e]);
+    }
+  }
+
+  async function pump() {
+    while (backlog.length) {
+      const job = backlog.shift();
+      if (job.events) {
+        const events = [...job.events];
+        while (backlog[0]?.events && events.length < batchSize) events.push(...backlog.shift().events);
+        await write(events);
+      } else {
+        await persist(job.run).catch((err) => console.error("Message monitor audit:", err.message));
+      }
+    }
+    running = null;
+  }
+
+  function push(job) {
+    if (backlog.length >= MAX_BACKLOG) return console.error("Message monitor backlog is full; dropping an event.");
+    backlog.push(job);
+    running ||= Promise.resolve().then(pump);
+  }
+
+  const idle = async () => {
+    while (running) await running;
+  };
+  // An outgoing server must not mark the incoming server's connection as down.
+  const link = (state, reason, at = Date.now()) => push({ run: async () => (await owns()) && audit.link(state, reason, at) });
+
+  return {
+    idle,
+    link,
+    handle(msg, reply) {
+      if (msg?.type === "events" && Array.isArray(msg.events)) push({ events: msg.events });
+      else if (msg?.type === "groups") push({ run: () => audit.syncGroups(msg.groups) });
+      else if (msg?.type === "link") link(msg.state, msg.reason, msg.at);
+      else if (msg?.type === "lookup") {
+        // The monitor caches what it captured itself, so a backlog need not hold this up for long.
+        Promise.race([idle(), sleep(1000)])
+          .then(() => audit.lookup(msg.groupId, msg.waId))
+          .then(
+            (parent) => reply({ type: "found", id: msg.id, parent }),
+            () => reply({ type: "found", id: msg.id, failed: true })
+          );
+      }
+    },
+  };
+}
+
+function createMonitorBridge({ env = process.env, dir = MONITOR_DIR, fetchImpl = fetch, launch, pool, store, audit: givenAudit, nodeVersion = process.versions.node, beatMs = 30000, restartMs = 5000, standbyMs = 30000 } = {}) {
   const port = Number(env.MONITOR_PORT) || 3105;
   const base = env.MONITOR_URL || `http://127.0.0.1:${port}`;
   const orgId = Number(env.MONITOR_ORG_ID) || 1;
@@ -43,6 +121,14 @@ function createMonitorBridge({ env = process.env, dir = MONITOR_DIR, fetchImpl =
   let child = null;
   let retired = false;
   let lastOutput = "";
+  const audit = givenAudit || (pool && canLaunch ? createMonitorAudit(pool) : null);
+  const writer = audit ? createAuditWriter(audit, db ? { owns: () => db.isOwner() } : {}) : null;
+  const attached = Boolean(db || writer);
+  let booted = false;
+  let restarts = 0;
+  let restartTimer = null;
+  let stopping = false;
+  let pulse = null;
 
   function offlineReason() {
     if (retired) return "The server is restarting. Try again in a minute.";
@@ -108,16 +194,52 @@ function createMonitorBridge({ env = process.env, dir = MONITOR_DIR, fetchImpl =
     retired = true;
     console.log("Message monitor: another server instance took over.");
     if (child?.connected) child.send({ type: "stop" });
+    if (!db?.reclaim) return;
+    // If that instance goes away, for example after a cancelled deploy, take the monitor back.
+    const standby = setInterval(async () => {
+      if (stopping) return clearInterval(standby);
+      if (child || !(await db.reclaim().catch(() => false))) return;
+      clearInterval(standby);
+      retired = false;
+      booted = false;
+      restarts = 0;
+      console.log("Message monitor: taking over again.");
+      resume();
+    }, standbyMs);
+    standby.unref();
+  }
+
+  const hasSession = async () => (db ? db.hasSession() : fs.existsSync(path.join(dataDir, "auth.db")));
+
+  function scheduleRestart() {
+    clearTimeout(restartTimer);
+    const delay = Math.min(restartMs * 2 ** Math.min(restarts, 6), 300000);
+    restarts += 1;
+    restartTimer = setTimeout(async () => {
+      if (retired || stopping || child) return;
+      try {
+        if ((await hasSession()) && !(await ensureRunning())) scheduleRestart();
+      } catch {
+        scheduleRestart();
+      }
+    }, delay);
+    restartTimer.unref();
   }
 
   async function spawnHosted() {
     if (child) return;
-    if (!(await db.isOwner())) return retire();
-    const rows = await db.load();
+    if (db && !(await db.isOwner())) return retire();
+    const rows = db ? await db.load() : null;
+    if (writer && !booted) {
+      booted = true;
+      writer.link("boot");
+    }
     lastOutput = "";
+    const startedAt = Date.now();
+    const mode = db ? { MONITOR_STORE: "ipc", MONITOR_TOKEN: hostedToken, MONITOR_SESSION_KEY: monitorSessionKey(env) } : {};
     const proc = spawn(process.execPath, [path.join(dir, "src", "index.js")], {
       cwd: dir,
-      env: { ...childEnv(), MONITOR_STORE: "ipc", MONITOR_TOKEN: hostedToken, MONITOR_SESSION_KEY: monitorSessionKey(env) },
+      env: { ...childEnv(), ...mode, ...(writer ? { MONITOR_CAPTURE: "ipc" } : {}) },
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe", "ipc"],
     });
@@ -129,7 +251,12 @@ function createMonitorBridge({ env = process.env, dir = MONITOR_DIR, fetchImpl =
     proc.stdout.on("data", forward);
     proc.stderr.on("data", forward);
     proc.on("message", (msg) => {
-      if (msg?.type !== "save") return;
+      if (msg?.type !== "save") {
+        if (retired && msg?.type === "link") return;
+        writer?.handle(msg, (reply) => proc.connected && proc.send(reply));
+        return;
+      }
+      if (!db) return;
       db.save(msg.batch).then(
         (ok) => ok || retire(),
         (err) => {
@@ -139,24 +266,32 @@ function createMonitorBridge({ env = process.env, dir = MONITOR_DIR, fetchImpl =
         }
       );
     });
-    const watch = setInterval(() => db.isOwner().then((ok) => ok || retire(), () => {}), 10000);
-    watch.unref();
+    const watch = db ? setInterval(() => db.isOwner().then((ok) => ok || retire(), () => {}), 10000) : null;
+    watch?.unref();
+    const beat = writer ? setInterval(() => retired || writer.link("beat"), beatMs) : null;
+    beat?.unref();
     proc.on("error", (err) => console.error("Message monitor launch:", err.message));
     proc.on("exit", (code) => {
       clearInterval(watch);
+      clearInterval(beat);
       if (child === proc) child = null;
       if (code && !retired) console.error(`Message monitor exited (${code})`);
+      if (writer && !retired) {
+        writer.link("down", "restart", Date.now());
+        if (Date.now() - startedAt > 60000) restarts = 0;
+        if (!stopping) scheduleRestart();
+      }
     });
-    proc.send({ type: "init", rows });
+    if (db) proc.send({ type: "init", rows });
   }
 
   function ensureRunning() {
     if (retired || (!canLaunch && !launch)) return Promise.resolve(false);
     if (!launching) {
       launching = (async () => {
-        await (launch || (db ? spawnHosted : spawnMonitor))();
+        await (launch || (attached ? spawnHosted : spawnMonitor))();
         for (let i = 0; i < 80; i += 1) {
-          if (retired || (db && !launch && !child)) return false;
+          if (retired || (attached && !launch && !child)) return false;
           await new Promise((r) => setTimeout(r, 250));
           try {
             await call("get", "/status");
@@ -194,7 +329,26 @@ function createMonitorBridge({ env = process.env, dir = MONITOR_DIR, fetchImpl =
     next();
   }
 
+  function mountAudit(app, middleware) {
+    const route = (method, p, fn) =>
+      app[method](`/api/monitor${p}`, ...middleware, guard, async (req, res) => {
+        if (!audit) return res.status(503).json({ code: "MONITOR_OFFLINE", error: "Message history is not available on this server." });
+        try {
+          res.json(await fn(req));
+        } catch (err) {
+          if (err.userStatus) return res.status(err.userStatus).json({ error: err.message });
+          console.error("Message monitor audit:", err.message);
+          res.status(500).json({ error: "Could not load message history. Try again." });
+        }
+      });
+    route("get", "/overview", () => audit.overview());
+    route("get", "/activity", (req) => audit.activity(req.query));
+    route("get", "/activity/:id", (req) => audit.history(req.params.id));
+    route("put", "/groups/:id/cutoffs", (req) => audit.setCutoffs(req.params.id, req.body?.cutoffs));
+  }
+
   function mount(app, ...middleware) {
+    mountAudit(app, middleware);
     for (const [method, route] of ROUTES) {
       app[method](`/api/monitor${route}`, ...middleware, guard, async (req, res) => {
         try {
@@ -213,14 +367,38 @@ function createMonitorBridge({ env = process.env, dir = MONITOR_DIR, fetchImpl =
   /** Brings a previously used monitor back up after a reboot. */
   async function resume() {
     if (!canLaunch) return;
+    if (db?.heartbeat && !pulse) {
+      pulse = setInterval(() => retired || db.heartbeat().then((ok) => ok || retire(), () => {}), 20000);
+      pulse.unref();
+    }
     try {
-      if (db ? await db.hasSession() : fs.existsSync(path.join(dataDir, "auth.db"))) await request("get", "/status");
+      const known = await hasSession();
+      if (writer && !booted && (!db || (await db.isOwner()))) {
+        booted = true;
+        writer.link("boot");
+      }
+      if (known) await request("get", "/status");
     } catch (err) {
       console.error("Message monitor resume:", err.message);
+      if (writer) scheduleRestart();
     }
   }
 
-  return { mount, resume, request };
+  /** Stops the attached monitor and saves what it already captured. */
+  async function stop() {
+    stopping = true;
+    clearTimeout(restartTimer);
+    const proc = child;
+    if (proc) {
+      const gone = new Promise((r) => proc.once("exit", r));
+      if (proc.connected) proc.send({ type: "stop" });
+      await Promise.race([gone, sleep(6000)]);
+    }
+    await Promise.race([writer?.idle(), sleep(5000)]);
+    await db?.drain?.();
+  }
+
+  return { mount, resume, request, stop, active: () => Boolean(child) };
 }
 
-module.exports = { createMonitorBridge };
+module.exports = { createMonitorBridge, createAuditWriter };

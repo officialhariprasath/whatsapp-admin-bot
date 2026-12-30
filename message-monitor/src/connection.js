@@ -52,7 +52,14 @@ function summarizeGroups(map) {
  * Owns the single WhatsApp connection.
  * status: disconnected | connecting | qr | pairing | linking | connected | reconnecting
  */
-export function createConnection({ store, makeSocket, renderQr, log = () => {}, groupRefreshMs = 10000, pairCooldownMs = 15000, pairTimeoutMs = 150000, handshakeMs = 45000, replacedRetries = 0, replacedDelayMs = 15000, now = Date.now }) {
+export function createConnection({ store, makeSocket, renderQr, log = () => {}, groupRefreshMs = 10000, pairCooldownMs = 15000, pairTimeoutMs = 150000, handshakeMs = 45000, replacedRetries = 0, replacedDelayMs = 15000, now = Date.now, observe = {} }) {
+  const tell = (name, ...args) => {
+    try {
+      observe[name]?.(...args);
+    } catch (err) {
+      log(`${name} failed: ${err.message}`);
+    }
+  };
   let session = null;
   let status = "disconnected";
   let qr = null;
@@ -121,6 +128,7 @@ export function createConnection({ store, makeSocket, renderQr, log = () => {}, 
       groups = summarizeGroups(map);
       groupsLoaded = true;
       groupsError = null;
+      tell("groups", groups, map);
     } catch (err) {
       if (session !== s) return;
       log(`group fetch failed: ${err.message}`);
@@ -195,6 +203,7 @@ export function createConnection({ store, makeSocket, renderQr, log = () => {}, 
       connectedAt = new Date(now()).toISOString();
       s.auth.saveCreds();
       log("connected");
+      tell("link", "up");
       fetchGroups(s, true);
     }
     if (u.connection === "close") {
@@ -202,6 +211,10 @@ export function createConnection({ store, makeSocket, renderQr, log = () => {}, 
       log(`closed (${code ?? "unknown"})`);
       qr = null;
       const linked = isLinked(s.auth.state.creds);
+      if (linked) {
+        const local = u.lastDisconnect?.initiatedBy === "local" && code !== RESTART_REQUIRED;
+        tell("link", "down", code === LOGGED_OUT ? "logged_out" : FATAL[code] || local ? "stopped" : "lost");
+      }
       if (pairing && !linked) {
         const expired = /QR refs/.test(u.lastDisconnect?.error?.message || "");
         let msg = PAIR_FAILED;
@@ -246,6 +259,7 @@ export function createConnection({ store, makeSocket, renderQr, log = () => {}, 
       throw err;
     }
     session = s;
+    tell("socket", s.sock, auth.state.creds);
     s.sock.ev.on("creds.update", (update) => {
       try {
         Object.assign(auth.state.creds, update);
@@ -260,6 +274,9 @@ export function createConnection({ store, makeSocket, renderQr, log = () => {}, 
     if (pairing) s.sock.ws?.on("CB:notification,type:link_code_companion_reg", (node) => onCodeEntered(s, node));
     s.sock.ev.on("groups.upsert", () => scheduleGroupFetch(s));
     s.sock.ev.on("group-participants.update", () => scheduleGroupFetch(s));
+    s.sock.ev.on("groups.update", (list) => {
+      if (Array.isArray(list) && list.some((g) => g?.subject)) scheduleGroupFetch(s);
+    });
     Promise.resolve()
       .then(() => s.sock.connect())
       .catch(() => {}); // failures are handled through connection.update
@@ -348,6 +365,7 @@ export function createConnection({ store, makeSocket, renderQr, log = () => {}, 
     logout() {
       return serial(async () => {
         let msg = saved ? FORGET_HINT : null;
+        if (saved || (session && isLinked(session.auth.state.creds))) tell("link", "down", "manual");
         if (session && isLinked(session.auth.state.creds)) {
           const s = session;
           session = null; // ignore the close event logout causes
@@ -374,6 +392,7 @@ export function createConnection({ store, makeSocket, renderQr, log = () => {}, 
         clearTimeout(groupTimer);
         clearTimeout(pairTimer);
         clearTimeout(retryTimer);
+        if (session && isLinked(session.auth.state.creds)) tell("link", "down", "restart");
         await teardown({ wipe: false });
       });
     },

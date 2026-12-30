@@ -63,6 +63,8 @@ function createPool() {
 }
 
 let pool = createPool();
+// Without a listener, a dropped idle connection would crash the server.
+pool.on("error", (err) => console.error("Database connection lost:", err.message));
 
 async function init() {
   if (process.env.DATABASE_URL) {

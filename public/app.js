@@ -383,7 +383,7 @@ async function refreshVisibleView() {
   if (isTabActive("mygroups") && userRole === "agent") jobs.push(loadMyGroups());
   if (isTabActive("sessions")) jobs.push(loadAllSessions());
   if (isTabActive("klreport") && userRole === "admin") jobs.push(loadKlReportPage());
-  if (isTabActive("msgmonitor") && userRole === "admin" && typeof loadMonitorPage === "function") jobs.push(loadMonitorPage());
+  if (isTabActive("msgmonitor") && userRole === "admin" && typeof loadMonitorPage === "function") jobs.push(loadMonitorPage(true));
   await Promise.all(jobs);
 }
 

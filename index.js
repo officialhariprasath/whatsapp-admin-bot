@@ -24,12 +24,30 @@ const {
 } = require("./auth");
 const { decideWhatsappAccess } = require("./access");
 const {
+  PERMISSIONS,
+  PERMISSION_KEYS,
+  defaultRolePermissions,
+  userHasPermission,
+  validatePermissionPatch,
+  validateRoleName,
+  resolveCustomRolePermissions,
+  validateCustomPermissionPatch,
+} = require("./permissions");
+const rateCfg = require("./rate-config");
+const {
   normalizeUsername,
   isValidUsername,
   looksLikePhone,
   loginIdentifier,
 } = require("./identity");
 const { todayIndia, hourInTimeZone, minuteInTimeZone, DEFAULT_TZ } = require("./time");
+const { createParseflowClient, isValidParseflowKey, maskParseflowKey } = require("./parseflow-client");
+const { createMonitorBridge } = require("./monitor-bridge");
+
+const parseflow = createParseflowClient({ baseUrl: process.env.PARSEFLOW_API_URL || "http://127.0.0.1:8100" });
+const PARSEFLOW_CONSOLE_URL = (process.env.PARSEFLOW_CONSOLE_URL || "").replace(/\/+$/, "") || null;
+const PARSEFLOW_WALLET_TTL_MS = 30 * 1000;
+const parseflowWalletCache = new Map();
 const {
   buildDashboardGroupRow,
   flattenMasterReportRows,
@@ -119,7 +137,7 @@ app.use(
 );
 app.use(cors());
 
-app.get("/group/:code/slots", (req, res) => {
+app.get(["/group/:code", "/group/:code/slots", "/group/:code/rates", "/group/:code/members", "/agent/:id", "/agent/:id/groups", "/manager/:id", "/manager/:id/groups"], (req, res) => {
   res.sendFile(path.join(__dirname, "public", "index.html"));
 });
 
@@ -366,26 +384,49 @@ async function loadSessionBillForRequest(req, res) {
   return session;
 }
 
-/** Admin or manager may upload/remove bills (manager must own the group). */
-async function requireAdminOrManagerBillAccess(req, res, next) {
-  try {
-    if (req.user?.role !== "manager" && req.user?.role !== "admin") {
-      return res.status(403).json({ error: "Managers or admin only" });
+async function userCan(user, key) {
+  if (user?.role === "admin") return true;
+  if (user?.role !== "manager" && user?.role !== "agent") return false;
+  if (user.customRoleId != null) return userHasPermission(user, null, key);
+  return userHasPermission(user, await db.getRolePermissions(user.orgId), key);
+}
+
+function permissionDenied(res, key) {
+  const label = PERMISSIONS.find((p) => p.key === key)?.label || key;
+  return res.status(403).json({ code: "PERMISSION_DENIED", error: `Your role is not allowed to: ${label}` });
+}
+
+function requirePermission(key) {
+  return async (req, res, next) => {
+    try {
+      if (!(await userCan(req.user, key))) return permissionDenied(res, key);
+      next();
+    } catch (err) {
+      res.status(500).json({ error: err.message });
     }
-    const sessionId = parsePositiveIntId(req.params.id);
-    if (!sessionId) {
-      return res.status(400).json({ error: "Invalid session" });
+  };
+}
+
+/** Role permission `key` plus access to the session's group. Sets req.billSession. */
+function requireSessionPermission(key) {
+  return async (req, res, next) => {
+    try {
+      if (!(await userCan(req.user, key))) return permissionDenied(res, key);
+      const sessionId = parsePositiveIntId(req.params.id);
+      if (!sessionId) {
+        return res.status(400).json({ error: "Invalid session" });
+      }
+      const session = await db.getSessionById(sessionId);
+      if (!session) return res.status(404).json({ error: "Session not found" });
+      if (!(await userCanAccessGroup(req.user, session.group_code))) {
+        return res.status(403).json({ error: "Forbidden" });
+      }
+      req.billSession = session;
+      next();
+    } catch (err) {
+      res.status(500).json({ error: err.message });
     }
-    const session = await db.getSessionById(sessionId);
-    if (!session) return res.status(404).json({ error: "Session not found" });
-    if (!(await userCanAccessGroup(req.user, session.group_code))) {
-      return res.status(403).json({ error: "Forbidden" });
-    }
-    req.billSession = session;
-    next();
-  } catch (err) {
-    res.status(500).json({ error: err.message });
-  }
+  };
 }
 
 async function uploadWhatsAppMediaForDocument(filePath, fileName) {
@@ -609,6 +650,9 @@ async function userFromToken(token) {
         managerId: manager.id,
         phone: manager.phone,
         username: manager.username,
+        customRoleId: manager.custom_role_id ?? null,
+        customRoleName: manager.custom_role_name ?? null,
+        customPermissions: manager.custom_role_id != null ? resolveCustomRolePermissions(manager.custom_permissions) : undefined,
       };
     }
   }
@@ -644,13 +688,6 @@ function requireAgent(req, res, next) {
 function requireManager(req, res, next) {
   if (req.user?.role !== "manager") {
     return res.status(403).json({ error: "Manager only" });
-  }
-  next();
-}
-
-function denyAgentExcel(req, res, next) {
-  if (req.user?.role === "agent") {
-    return res.status(403).json({ error: "Excel download is not available for agents" });
   }
   next();
 }
@@ -1175,19 +1212,28 @@ app.post("/api/login", async (req, res) => {
 app.get("/api/me", resolveUser, async (req, res) => {
   const org = await db.getOrganization(req.user.orgId);
   const orgInfo = { orgId: req.user.orgId, orgName: org?.name || "" };
+  const rolePerms = await db.getRolePermissions(req.user.orgId);
+  const permissions = Object.fromEntries(
+    PERMISSION_KEYS.map((k) => [k, userHasPermission(req.user, rolePerms, k)])
+  );
   if (req.user.role === "admin") {
     let username = req.user.username;
     if (!username) {
       const primary = await db.getPrimaryTenantAdmin(req.user.orgId);
       username = primary?.username || "admin";
     }
-    return res.json({ ...req.user, ...orgInfo, username });
+    return res.json({ ...req.user, ...orgInfo, username, permissions });
   }
   if (req.user.role === "manager") {
-    const canEdit = await db.managersCanEditGroups(req.user.orgId);
-    return res.json({ ...req.user, ...orgInfo, managers_can_edit_groups: canEdit });
+    const { customPermissions, ...me } = req.user;
+    return res.json({
+      ...me,
+      ...orgInfo,
+      managers_can_edit_groups: permissions.edit_groups,
+      permissions,
+    });
   }
-  res.json({ ...req.user, ...orgInfo });
+  res.json({ ...req.user, ...orgInfo, permissions });
 });
 
 // ---------------- API: GROUPS (Protected) ----------------
@@ -1226,6 +1272,70 @@ app.post("/api/groups", resolveUser, requireAdmin, async (req, res) => {
   }
 });
 
+/** Parses { add: [], remove: [] } into unique, disjoint lists, or returns null. */
+function parseAssignDelta(v, norm) {
+  if (!rateCfg.isObj(v) || Object.keys(v).some((k) => k !== "add" && k !== "remove")) return null;
+  const out = {};
+  for (const k of ["add", "remove"]) {
+    const list = v[k] === undefined ? [] : v[k];
+    if (!Array.isArray(list) || list.length > 5000) return null;
+    const vals = list.map(norm);
+    if (vals.some((x) => !x)) return null;
+    out[k] = [...new Set(vals)];
+  }
+  const adding = new Set(out.add);
+  return out.remove.some((x) => adding.has(x)) ? null : out;
+}
+function parseMemberChanges(v) {
+  if (!rateCfg.isObj(v) || Object.keys(v).some((k) => k !== "agents" && k !== "managers")) return null;
+  const out = {};
+  for (const k of ["agents", "managers"]) {
+    if (v[k] === undefined) continue;
+    out[k] = parseAssignDelta(v[k], (x) => (typeof x === "number" ? parsePositiveIntId(x) : null));
+    if (!out[k]) return null;
+  }
+  return Object.keys(out).length ? out : null;
+}
+const BAD_ASSIGNMENT = { error: "Invalid assignment changes" };
+
+app.patch("/api/groups/:code/members", resolveUser, async (req, res) => {
+  try {
+    const { role, orgId, managerId } = req.user;
+    if (role !== "admin" && role !== "manager") return res.status(403).json({ error: "Forbidden" });
+    if (role === "manager" && !(await userCan(req.user, "edit_groups"))) return permissionDenied(res, "edit_groups");
+    if (role === "manager" && req.body?.managers !== undefined) {
+      return res.status(403).json({ error: "Managers cannot change manager assignments" });
+    }
+    const code = String(req.params.code || "").trim();
+    if (!isValidGroupCode(code)) return role === "admin" ? res.status(404).json({ error: "Group not found" }) : res.status(403).json({ error: "Forbidden" });
+    const changes = parseMemberChanges(req.body);
+    if (!changes) return res.status(400).json(BAD_ASSIGNMENT);
+    const out = await db.changeGroupMembers(orgId, code, changes, role === "manager" ? managerId : null);
+    notifyOrg(orgId);
+    res.json({ success: true, ...out });
+  } catch (err) {
+    sendWriteError(res, err);
+  }
+});
+
+for (const kind of ["agents", "managers"]) {
+  app.patch(`/api/${kind}/:id/groups`, resolveUser, requireAdmin, async (req, res) => {
+    try {
+      const id = parsePositiveIntId(req.params.id);
+      if (!id) return res.status(400).json({ error: `Invalid ${kind.slice(0, -1)} id` });
+      const delta = rateCfg.isObj(req.body) && (req.body.add !== undefined || req.body.remove !== undefined)
+        ? parseAssignDelta(req.body, (c) => { const s = typeof c === "string" ? c.trim().toUpperCase() : ""; return isValidGroupCode(s) ? s : null; })
+        : null;
+      if (!delta) return res.status(400).json(BAD_ASSIGNMENT);
+      const groups = await db.changeMemberGroups(req.user.orgId, kind, id, delta);
+      notifyOrg(req.user.orgId);
+      res.json({ success: true, groups });
+    } catch (err) {
+      sendWriteError(res, err);
+    }
+  });
+}
+
 app.put("/api/groups/:code", resolveUser, async (req, res) => {
   try {
     const { newCode, times, agentIds, managerIds } = req.body || {};
@@ -1237,6 +1347,15 @@ app.put("/api/groups/:code", resolveUser, async (req, res) => {
     const code = String(req.params.code || "").trim();
 
     const orgId = req.user.orgId;
+    let members;
+    if (req.body?.members !== undefined && (req.user.role === "admin" || (req.user.role === "manager" && (await userCan(req.user, "edit_groups"))))) {
+      if (req.user.role === "manager" && req.body.members?.managers !== undefined) {
+        return res.status(403).json({ error: "Managers cannot change manager assignments" });
+      }
+      const changes = parseMemberChanges(req.body.members);
+      if (!changes || agentIds !== undefined || managerIds !== undefined) return res.status(400).json(BAD_ASSIGNMENT);
+      members = { orgId, changes, byManager: req.user.role === "manager" ? req.user.managerId : null };
+    }
     if (req.user.role === "admin") {
       if (!(await db.groupInOrg(code, orgId))) {
         return res.status(404).json({ error: "Group not found" });
@@ -1249,7 +1368,8 @@ app.put("/api/groups/:code", resolveUser, async (req, res) => {
         target,
         cleanTimes,
         Array.isArray(agentIds) ? await db.filterIdsInOrg("agents", agentIds, orgId) : undefined,
-        Array.isArray(managerIds) ? await db.filterIdsInOrg("managers", managerIds, orgId) : undefined
+        Array.isArray(managerIds) ? await db.filterIdsInOrg("managers", managerIds, orgId) : undefined,
+        members
       );
       groupOrgCache.clear();
       notifyOrg(req.user.orgId);
@@ -1257,7 +1377,7 @@ app.put("/api/groups/:code", resolveUser, async (req, res) => {
     }
 
     if (req.user.role === "manager") {
-      const canEdit = await db.managersCanEditGroups(orgId);
+      const canEdit = await userCan(req.user, "edit_groups");
       if (!canEdit) {
         return res.status(403).json({ error: "Managers cannot edit groups" });
       }
@@ -1275,7 +1395,8 @@ app.put("/api/groups/:code", resolveUser, async (req, res) => {
         code.trim().toUpperCase(),
         cleanTimes,
         Array.isArray(agentIds) ? await db.filterIdsInOrg("agents", agentIds, orgId) : undefined,
-        undefined
+        undefined,
+        members
       );
       notifyOrg(req.user.orgId);
       return res.json({ success: true });
@@ -1283,6 +1404,7 @@ app.put("/api/groups/:code", resolveUser, async (req, res) => {
 
     return res.status(403).json({ error: "Forbidden" });
   } catch (err) {
+    if (err.status) return sendWriteError(res, err);
     res.status(500).json({ error: err.message });
   }
 });
@@ -1414,7 +1536,7 @@ app.get("/api/dashboard/sessions/:id", resolveUser, async (req, res) => {
 app.post(
   "/api/sessions/:id/bill",
   resolveUser,
-  requireAdminOrManagerBillAccess,
+  requireSessionPermission("bill_upload"),
   (req, res, next) => {
     billImageUpload.single("bill")(req, res, (err) => {
       if (err) {
@@ -1459,7 +1581,7 @@ app.post(
   }
 );
 
-app.delete("/api/sessions/:id/bill", resolveUser, requireAdminOrManagerBillAccess, async (req, res) => {
+app.delete("/api/sessions/:id/bill", resolveUser, requireSessionPermission("bill_upload"), async (req, res) => {
   try {
     const sessionId = Number(req.params.id);
     if (!Number.isFinite(sessionId)) {
@@ -1480,7 +1602,7 @@ app.delete("/api/sessions/:id/bill", resolveUser, requireAdminOrManagerBillAcces
   }
 });
 
-app.get("/api/sessions/:id/bill/view", resolveUser, async (req, res) => {
+app.get("/api/sessions/:id/bill/view", resolveUser, requirePermission("bill_view"), async (req, res) => {
   try {
     const session = await loadSessionBillForRequest(req, res);
     if (!session) return;
@@ -1494,7 +1616,7 @@ app.get("/api/sessions/:id/bill/view", resolveUser, async (req, res) => {
   }
 });
 
-app.get("/api/sessions/:id/bill/file", resolveUser, async (req, res) => {
+app.get("/api/sessions/:id/bill/file", resolveUser, requirePermission("bill_view"), async (req, res) => {
   try {
     const session = await loadSessionBillForRequest(req, res);
     if (!session) return;
@@ -1533,17 +1655,10 @@ function resolveDateParam(raw, fallback = today()) {
   return isIsoDateStr(t) ? t : null;
 }
 
-function requireAdminOrManagerRole(req, res, next) {
-  if (req.user?.role !== "admin" && req.user?.role !== "manager") {
-    return res.status(403).json({ error: "Admin or manager access required" });
-  }
-  next();
-}
-
 app.post(
   "/api/sessions/:id/model-excel",
   resolveUser,
-  requireAdminOrManagerBillAccess,
+  requireSessionPermission("model_upload"),
   (req, res, next) => {
     modelExcelUpload.single("file")(req, res, (err) => {
       if (err) return res.status(400).json({ error: err.message || "Excel upload failed" });
@@ -1644,7 +1759,7 @@ app.post(
   }
 );
 
-app.get("/api/sessions/:id/validation", resolveUser, requireAdminOrManagerBillAccess, async (req, res) => {
+app.get("/api/sessions/:id/validation", resolveUser, requireSessionPermission("validate"), async (req, res) => {
   try {
     const session = await db.getSessionById(Number(req.params.id));
     if (!session) return res.status(404).json({ error: "Session not found" });
@@ -1653,6 +1768,7 @@ app.get("/api/sessions/:id/validation", resolveUser, requireAdminOrManagerBillAc
     }
     const items = await db.getSessionSiItems(session.id);
     const firstUnapproved = items.find((it) => !it.is_approved);
+    const rates = await db.getSessionRateConfig(session);
     res.json({
       session: {
         id: session.id,
@@ -1666,6 +1782,9 @@ app.get("/api/sessions/:id/validation", resolveUser, requireAdminOrManagerBillAc
       },
       slotResult: session.slot_result || null,
       validBoards: VALID_BOARDS,
+      // Approving regenerates the bill, so warn against the current ranges.
+      priceBands: rateCfg.priceBands(rates.current),
+      ratesOutdated: rates.outdated,
       items,
       resumeSiNo: firstUnapproved ? firstUnapproved.si_no : items[0]?.si_no || 1,
     });
@@ -1674,7 +1793,7 @@ app.get("/api/sessions/:id/validation", resolveUser, requireAdminOrManagerBillAc
   }
 });
 
-app.put("/api/sessions/:id/validation/:siNo", resolveUser, requireAdminOrManagerBillAccess, async (req, res) => {
+app.put("/api/sessions/:id/validation/:siNo", resolveUser, requireSessionPermission("validate"), async (req, res) => {
   try {
     const sessionId = parsePositiveIntId(req.params.id);
     const siNo = parsePositiveIntId(req.params.siNo);
@@ -1743,13 +1862,14 @@ app.put("/api/sessions/:id/validation/:siNo", resolveUser, requireAdminOrManager
       cleanRows.push({ board, no, price, set });
     }
 
-    const autoEdited = buildEditedJsonString(cleanRows) !== buildEditedJsonString(existing.raw_rows);
-    const wasEdited = Boolean(req.body.wasEdited) || autoEdited;
+    // Accuracy % depends on this: an SI is "edited" only if the approved rows differ from the bot's rows.
+    const wasEdited = buildEditedJsonString(cleanRows) !== buildEditedJsonString(existing.raw_rows);
 
     const result = await db.approveSessionSiItem(sessionId, siNo, {
       approvedRows: cleanRows,
       wasEdited,
       approvedBy: actorLabel(req.user),
+      guardReprice: req.body.confirmReprice === false,
     });
     if (!result) {
       return res.status(404).json({ error: `SI.No ${siNo} not found in this session` });
@@ -1769,11 +1889,12 @@ app.put("/api/sessions/:id/validation/:siNo", resolveUser, requireAdminOrManager
       },
     });
   } catch (err) {
+    if (err.reprice) return res.status(409).json({ code: "REPRICE_CONFIRM_REQUIRED", error: err.message });
     res.status(500).json({ error: err.message });
   }
 });
 
-app.get("/api/sessions/:id/final-bill", resolveUser, async (req, res) => {
+app.get("/api/sessions/:id/final-bill", resolveUser, requirePermission("final_bill"), async (req, res) => {
   try {
     const sessionId = parsePositiveIntId(req.params.id);
     if (!sessionId) return res.status(400).json({ error: "Invalid session" });
@@ -1786,14 +1907,14 @@ app.get("/api/sessions/:id/final-bill", resolveUser, async (req, res) => {
       return res.status(404).json({
         code: "NO_MODEL_EXCEL",
         error: "Model Excel has not been uploaded for this session yet",
-        hasFallbackImage: Boolean(session.bill_image_path),
+        hasFallbackImage: Boolean(session.bill_image_path) && (await userCan(req.user, "bill_view")),
       });
     }
 
     const totalSi = Number(session.total_si) || 0;
     const approvedSi = Number(session.approved_si) || 0;
     const isValidated = Boolean(session.validated_at) || approvedSi === totalSi;
-    const allowPreview = req.query.preview === "1" && req.user.role !== "agent";
+    const allowPreview = req.query.preview === "1" && (await userCan(req.user, "validate"));
     if (!isValidated && !allowPreview) {
       return res.status(409).json({
         code: "VALIDATION_INCOMPLETE",
@@ -1803,10 +1924,11 @@ app.get("/api/sessions/:id/final-bill", resolveUser, async (req, res) => {
       });
     }
 
-    const [siItems, rateConfig] = await Promise.all([
+    const [siItems, rates] = await Promise.all([
       db.getSessionSiItems(session.id),
-      db.getEffectiveRateConfig(session.org_id, session.group_code),
+      db.getSessionRateConfig(session),
     ]);
+    const rateConfig = rates.config;
     const flatRows = [];
     for (const item of siItems) {
       if (!item.is_approved) continue;
@@ -1829,14 +1951,16 @@ app.get("/api/sessions/:id/final-bill", resolveUser, async (req, res) => {
       result4d: report.result4d,
       hasResult: report.hasResult,
       report,
-      hasFallbackImage: Boolean(session.bill_image_path),
+      ratesOutdated: rates.outdated && (await userCan(req.user, "validate")),
+      skippedRows: rateCfg.findOutOfRangeRows(flatRows, rateConfig).length,
+      hasFallbackImage: Boolean(session.bill_image_path) && (await userCan(req.user, "bill_view")),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
   }
 });
 
-app.get("/api/sessions/:id/validated-excel", resolveUser, denyAgentExcel, async (req, res) => {
+app.get("/api/sessions/:id/validated-excel", resolveUser, requirePermission("validated_excel"), async (req, res) => {
   try {
     const sessionId = parsePositiveIntId(req.params.id);
     if (!sessionId) return res.status(400).json({ error: "Invalid session" });
@@ -1845,6 +1969,12 @@ app.get("/api/sessions/:id/validated-excel", resolveUser, denyAgentExcel, async 
       return res.status(404).json({ error: "Model Excel file not found" });
     }
     if (!(await assertGroupAccess(req, res, session.group_code))) return;
+    const validationComplete =
+      Boolean(session.validated_at) ||
+      (Number(session.approved_si) || 0) === (Number(session.total_si) || 0);
+    if (!validationComplete && !(await userCan(req.user, "validate"))) {
+      return res.status(409).json({ code: "VALIDATION_INCOMPLETE", error: "Validation is not complete yet" });
+    }
 
     const isXlsx = path.extname(session.model_excel_path || "").toLowerCase() === ".xlsx";
     const outExt = isXlsx ? ".xlsx" : ".xlsm";
@@ -1859,10 +1989,11 @@ app.get("/api/sessions/:id/validated-excel", resolveUser, denyAgentExcel, async 
       return res.sendFile(path.resolve(session.validated_excel_path));
     }
 
-    const [siItems, rateConfig] = await Promise.all([
+    const [siItems, rates] = await Promise.all([
       db.getSessionSiItems(session.id),
-      db.getEffectiveRateConfig(session.org_id, session.group_code),
+      db.getSessionRateConfig(session),
     ]);
+    const rateConfig = rates.config;
     const flatRows = siItems
       .filter((it) => it.is_approved)
       .flatMap((it) => it.approved_rows || []);
@@ -1885,7 +2016,8 @@ app.get("/api/sessions/:id/validated-excel", resolveUser, denyAgentExcel, async 
       if (
         freshSession &&
         freshSession.model_excel_path === session.model_excel_path &&
-        (freshSession.slot_result || "") === (session.slot_result || "")
+        (freshSession.slot_result || "") === (session.slot_result || "") &&
+        rateCfg.sameConfig((await db.getSessionRateConfig(freshSession)).config, rateConfig)
       ) {
         ensureValidatedExcelsDir();
         const cachePath = path.join(VALIDATED_EXCELS_DIR, `validated_${session.id}${outExt}`);
@@ -1918,7 +2050,7 @@ app.get("/api/slot-results", resolveUser, async (req, res) => {
   }
 });
 
-app.put("/api/slot-results", resolveUser, requireAdminOrManagerRole, async (req, res) => {
+app.put("/api/slot-results", resolveUser, requirePermission("slot_results"), async (req, res) => {
   try {
     const date = resolveDateParam(req.body?.date);
     const slot = safeStr(req.body?.slot).trim().toUpperCase();
@@ -1936,7 +2068,7 @@ app.put("/api/slot-results", resolveUser, requireAdminOrManagerRole, async (req,
   }
 });
 
-app.delete("/api/slot-results", resolveUser, requireAdminOrManagerRole, async (req, res) => {
+app.delete("/api/slot-results", resolveUser, requirePermission("slot_results"), async (req, res) => {
   try {
     const rawDate = req.query.date !== undefined ? req.query.date : req.body?.date;
     const rawSlot = req.query.slot !== undefined ? req.query.slot : req.body?.slot;
@@ -2014,13 +2146,17 @@ app.get("/api/reports/kl-summary", resolveUser, requireAdmin, async (req, res) =
     );
 
     const modelSessions = sessions.filter((s) => Boolean(s.model_excel_path || s.model_uploaded_at));
-    const approvedBySid = await db.getApprovedRowsBySessionIds(modelSessions.map((s) => s.id));
+    const modelIds = modelSessions.map((s) => s.id);
+    const [approvedBySid, frozenBySid] = await Promise.all([
+      db.getApprovedRowsBySessionIds(modelIds),
+      db.getRateSnapshotsBySessionIds(modelIds),
+    ]);
 
     const sessionReports = modelSessions.map((s) => {
       const totalSi = Number(s.total_si) || 0;
       const approvedSi = Number(s.approved_si) || 0;
       const isValidated = Boolean(s.validated_at) || approvedSi === totalSi;
-      const cfg = groupRateMap.get(s.group_code) || orgRateCfg;
+      const cfg = frozenBySid.get(s.id) || groupRateMap.get(s.group_code) || orgRateCfg;
       const rows = approvedBySid.get(s.id) || [];
       const report = calculateKlReport(rows, s.slot_result || "", cfg);
       return {
@@ -2070,84 +2206,89 @@ app.get("/api/settings/rates", resolveUser, requireAdmin, async (req, res) => {
   }
 });
 
+function sendWriteError(res, err) {
+  if (err.code === "23503") return res.status(404).json({ error: "That item no longer exists" });
+  res.status(err.status || 500).json({ error: err.message });
+}
+
+function hasRateFields(body) {
+  const count = (o) => (rateCfg.isObj(o) ? Object.keys(o).length : 0);
+  return count(body.rates) > 0 || (rateCfg.isObj(body.prizes) && Object.values(body.prizes).some((b) => count(b) > 0));
+}
+
 app.put("/api/settings/rates", resolveUser, requireAdmin, async (req, res) => {
   try {
-    const groupCode = req.body?.groupCode ? String(req.body.groupCode).trim().toUpperCase() : null;
-    if (groupCode && !(await db.groupInOrg(groupCode, req.user.orgId))) {
+    const body = req.body ?? {};
+    if (!rateCfg.isObj(body)) return res.status(400).json({ error: "Invalid request body" });
+    if (body.groupCode != null && typeof body.groupCode !== "string") {
+      return res.status(400).json({ error: "Invalid group code" });
+    }
+    const groupCode = body.groupCode ? body.groupCode.trim().toUpperCase() : null;
+    if (groupCode && (groupCode.includes("\0") || !(await db.groupInOrg(groupCode, req.user.orgId)))) {
       return res.status(404).json({ error: "Group not found in your organization" });
     }
-    const base = await db.getEffectiveRateConfig(req.user.orgId, groupCode);
-    const nextRates = { ...base.rates };
-    if (req.body?.rates !== undefined) {
-      if (!req.body.rates || typeof req.body.rates !== "object" || Array.isArray(req.body.rates)) {
-        return res.status(400).json({ error: "rates must be an object" });
-      }
-      for (const k of Object.keys(req.body.rates)) {
-        if (!TICKET_KEYS.includes(k)) {
-          return res.status(400).json({ error: `Unknown ticket key '${k}'` });
-        }
-        const v = Number(req.body.rates[k]);
-        if (!Number.isFinite(v) || v < 0) {
-          return res.status(400).json({ error: `Invalid rate for ${k}` });
-        }
-        nextRates[k] = v;
-      }
-    }
-
-    const nextPrizes = {};
-    for (const bandKey of Object.keys(DEFAULT_RATE_CONFIG.prizes)) {
-      nextPrizes[bandKey] = { ...(base.prizes?.[bandKey] || DEFAULT_RATE_CONFIG.prizes[bandKey]) };
-    }
-    if (req.body?.prizes !== undefined) {
-      if (!req.body.prizes || typeof req.body.prizes !== "object" || Array.isArray(req.body.prizes)) {
-        return res.status(400).json({ error: "prizes must be an object" });
-      }
-      for (const bandKey of Object.keys(req.body.prizes)) {
-        const defBand = DEFAULT_RATE_CONFIG.prizes[bandKey];
-        if (!defBand) {
-          return res.status(400).json({ error: `Unknown prize band '${bandKey}'` });
-        }
-        const incoming = req.body.prizes[bandKey];
-        if (!incoming || typeof incoming !== "object" || Array.isArray(incoming)) {
-          return res.status(400).json({ error: `Prize band '${bandKey}' must be an object` });
-        }
-        for (const prop of Object.keys(incoming)) {
-          if (!Object.prototype.hasOwnProperty.call(defBand, prop)) {
-            return res.status(400).json({ error: `Unknown property '${prop}' in prize band '${bandKey}'` });
-          }
-          const num = Number(incoming[prop]);
-          if (!Number.isFinite(num) || num < 0) {
-            return res.status(400).json({ error: `Invalid numeric value for ${bandKey}.${prop}` });
-          }
-          nextPrizes[bandKey][prop] = num;
-        }
-        if (
-          nextPrizes[bandKey].minPrice !== undefined &&
-          nextPrizes[bandKey].maxPrice !== undefined &&
-          nextPrizes[bandKey].minPrice > nextPrizes[bandKey].maxPrice
-        ) {
-          return res.status(400).json({ error: `${bandKey}: minPrice cannot exceed maxPrice` });
-        }
-      }
-    }
-
-    const saved = await db.upsertRateConfig(
-      req.user.orgId,
-      groupCode,
-      { rates: nextRates, prizes: nextPrizes },
-      actorLabel(req.user)
-    );
+    const { row } = await db.patchRateConfig(req.user.orgId, groupCode, body, actorLabel(req.user));
     notifyOrg(req.user.orgId);
-    res.json({ success: true, config: saved });
+    res.json({ success: true, config: row });
+  } catch (err) {
+    sendWriteError(res, err);
+  }
+});
+
+// Per-group rates: admins, or staff with edit_group_rates on their assigned groups.
+async function requireGroupRatesAccess(req, res, next) {
+  try {
+    if (!(await userCan(req.user, "edit_group_rates"))) return permissionDenied(res, "edit_group_rates");
+    const code = String(req.params.code || "").trim().toUpperCase();
+    const isAdmin = req.user.role === "admin";
+    const usable = code && code.length <= 50 && !code.includes("\0");
+    if (!usable || !(await userCanAccessGroup(req.user, code)) || !(await db.groupInOrg(code, req.user.orgId))) {
+      return isAdmin ? res.status(404).json({ error: "Group not found" }) : res.status(403).json({ error: "Forbidden" });
+    }
+    req.ratesGroup = code;
+    next();
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+}
+
+app.get("/api/groups/:code/rates", resolveUser, requireGroupRatesAccess, async (req, res) => {
+  try {
+    res.json(await db.getGroupRateView(req.user.orgId, req.ratesGroup));
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+app.put("/api/groups/:code/rates", resolveUser, requireGroupRatesAccess, async (req, res) => {
+  try {
+    const body = req.body;
+    if (!rateCfg.isObj(body)) return res.status(400).json({ error: "Invalid request body" });
+    const shape = rateCfg.applyPatch({}, body, { allowClear: true });
+    if (shape.error) return res.status(400).json({ error: shape.error });
+    if (!hasRateFields(body)) return res.status(400).json({ error: "No changes to save" });
+    const { view } = await db.patchRateConfig(req.user.orgId, req.ratesGroup, body, actorLabel(req.user));
+    notifyOrg(req.user.orgId);
+    res.json({ success: true, ...view });
+  } catch (err) {
+    sendWriteError(res, err);
+  }
+});
+
+app.delete("/api/groups/:code/rates", resolveUser, requireGroupRatesAccess, async (req, res) => {
+  try {
+    const view = await db.deleteGroupRateConfig(req.user.orgId, req.ratesGroup);
+    notifyOrg(req.user.orgId);
+    res.json({ success: true, ...view });
+  } catch (err) {
+    sendWriteError(res, err);
   }
 });
 
 app.delete("/api/settings/rates/:groupCode", resolveUser, requireAdmin, async (req, res) => {
   try {
     const code = String(req.params.groupCode || "").trim().toUpperCase();
-    if (!code || !(await db.groupInOrg(code, req.user.orgId))) {
+    if (!code || code.includes("\0") || !(await db.groupInOrg(code, req.user.orgId))) {
       return res.status(404).json({ error: "Group not found in your organization" });
     }
     await db.deleteGroupRateConfig(req.user.orgId, code);
@@ -2208,7 +2349,7 @@ app.get("/api/dashboard/analytics", resolveUser, async (req, res) => {
   }
 });
 
-app.get("/api/download/:sessionId", resolveUser, denyAgentExcel, async (req, res) => {
+app.get("/api/download/:sessionId", resolveUser, requirePermission("excel_download"), async (req, res) => {
   try {
     const sid = parsePositiveIntId(req.params.sessionId);
     if (!sid) return res.status(400).json({ error: "Invalid session id" });
@@ -2224,7 +2365,7 @@ app.get("/api/download/:sessionId", resolveUser, denyAgentExcel, async (req, res
 });
 
 // ---------------- REPORT: GROUP SESSIONS ----------------
-app.get("/api/report/group/:code", resolveUser, denyAgentExcel, async (req, res) => {
+app.get("/api/report/group/:code", resolveUser, requirePermission("excel_download"), async (req, res) => {
   try {
     const group = await db.getGroup(req.params.code);
     if (!group) return res.status(404).json({ error: "Group not found" });
@@ -2263,7 +2404,7 @@ app.get("/api/report/group/:code", resolveUser, denyAgentExcel, async (req, res)
 });
 
 // ---------------- REPORT: MASTER DATE REPORT ----------------
-app.get("/api/report/date/:date", resolveUser, denyAgentExcel, async (req, res) => {
+app.get("/api/report/date/:date", resolveUser, requirePermission("excel_download"), async (req, res) => {
   try {
     const date = resolveDateParam(req.params.date, null);
     if (!date) return res.status(400).json({ error: "Invalid date (YYYY-MM-DD)" });
@@ -2499,19 +2640,91 @@ app.get("/api/org/plan", resolveUser, requireAdmin, async (req, res) => {
   }
 });
 
+async function parseflowWalletForOrg(orgId, apiKey, { refresh = false } = {}) {
+  const cached = parseflowWalletCache.get(orgId);
+  if (!refresh && cached && cached.apiKey === apiKey && Date.now() - cached.at < PARSEFLOW_WALLET_TTL_MS) {
+    return cached.result;
+  }
+  const result = await parseflow.getWallet(apiKey);
+  if (result.ok) parseflowWalletCache.set(orgId, { at: Date.now(), apiKey, result });
+  else parseflowWalletCache.delete(orgId);
+  return result;
+}
+
+app.get("/api/parseflow/summary", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const integration = await db.getParseflowIntegration(req.user.orgId);
+    const [walletResult, plans] = await Promise.all([
+      integration
+        ? parseflowWalletForOrg(req.user.orgId, integration.apiKey, { refresh: req.query.refresh === "1" })
+        : null,
+      parseflow.getPlans(),
+    ]);
+    res.json({
+      connected: Boolean(integration),
+      keyHint: integration ? maskParseflowKey(integration.apiKey) : null,
+      connectedAt: integration?.connectedAt || null,
+      wallet: walletResult?.ok ? walletResult.wallet : null,
+      walletError: walletResult && !walletResult.ok ? { code: walletResult.code, message: walletResult.message } : null,
+      plans,
+      consoleUrl: PARSEFLOW_CONSOLE_URL,
+    });
+  } catch (err) {
+    res.status(500).json({ error: "Could not load ParseFlow details" });
+  }
+});
+
+app.put("/api/settings/parseflow", resolveUser, requireAdmin, denyImpersonation, async (req, res) => {
+  try {
+    const apiKey = typeof req.body?.apiKey === "string" ? req.body.apiKey.trim() : "";
+    if (!isValidParseflowKey(apiKey)) {
+      return res.status(400).json({ error: "Paste a ParseFlow API key (starts with pf_live_ or pf_test_).", code: "invalid_key" });
+    }
+    const check = await parseflow.getWallet(apiKey);
+    if (!check.ok) {
+      const status = check.code === "invalid_key" || check.code === "missing_scope" ? 400 : 502;
+      return res.status(status).json({ error: check.message, code: check.code });
+    }
+    await db.setParseflowApiKey(req.user.orgId, apiKey);
+    parseflowWalletCache.set(req.user.orgId, { at: Date.now(), apiKey, result: check });
+    notifyOrg(req.user.orgId);
+    res.json({ connected: true, keyHint: maskParseflowKey(apiKey), wallet: check.wallet });
+  } catch (err) {
+    res.status(500).json({ error: "Could not save the ParseFlow connection" });
+  }
+});
+
+app.delete("/api/settings/parseflow", resolveUser, requireAdmin, denyImpersonation, async (req, res) => {
+  try {
+    await db.clearParseflowApiKey(req.user.orgId);
+    parseflowWalletCache.delete(req.user.orgId);
+    notifyOrg(req.user.orgId);
+    res.json({ connected: false });
+  } catch (err) {
+    res.status(500).json({ error: "Could not disconnect ParseFlow" });
+  }
+});
+
 app.get("/api/settings/permissions", resolveUser, async (req, res) => {
   try {
-    const managersCanEdit = await db.managersCanEditGroups(req.user.orgId);
+    const permissions = await db.getRolePermissions(req.user.orgId);
     res.json({
-      managers_can_edit_groups: managersCanEdit,
-      matrix: {
-        excel_status: { admin: true, manager: true, agent: true },
-        excel_download: { admin: true, manager: true, agent: false },
-        bill_view_download: { admin: true, manager: true, agent: true },
-        bill_upload: { admin: true, manager: true, agent: false },
-        edit_groups: { admin: true, manager: managersCanEdit, agent: false },
-        manage_staff: { admin: true, manager: false, agent: false },
-      },
+      ...(req.user.role === "admin" ? { customRoles: await db.listCustomRoles(req.user.orgId) } : {}),
+      managers_can_edit_groups:
+        req.user.customRoleId != null ? userHasPermission(req.user, permissions, "edit_groups") : permissions.manager.edit_groups,
+      permissions,
+      defaults: defaultRolePermissions(),
+      definitions: PERMISSIONS.map(({ key, label, agentLocked }) => ({
+        key,
+        label,
+        agentLocked: Boolean(agentLocked),
+      })),
+      matrix: Object.fromEntries(
+        PERMISSION_KEYS.map((k) => [
+          k,
+          { admin: true, manager: permissions.manager[k], agent: permissions.agent[k] },
+        ])
+      ),
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2520,11 +2733,111 @@ app.get("/api/settings/permissions", resolveUser, async (req, res) => {
 
 app.post("/api/settings/permissions", resolveUser, requireAdmin, async (req, res) => {
   try {
-    const enabled = Boolean(req.body?.managers_can_edit_groups);
-    await db.setManagersCanEditGroups(req.user.orgId, enabled);
-    res.json({ success: true, managers_can_edit_groups: enabled });
+    const body = req.body || {};
+    if (body.permissions === undefined && typeof body.managers_can_edit_groups === "boolean") {
+      await db.setManagersCanEditGroups(req.user.orgId, body.managers_can_edit_groups);
+      const permissions = await db.getRolePermissions(req.user.orgId);
+      notifyOrg(req.user.orgId);
+      return res.json({ success: true, managers_can_edit_groups: permissions.manager.edit_groups, permissions });
+    }
+    const { patch, error } = validatePermissionPatch(body.permissions);
+    if (error) return res.status(400).json({ error });
+    const permissions = await db.updateRolePermissions(req.user.orgId, patch);
+    notifyOrg(req.user.orgId);
+    res.json({ success: true, managers_can_edit_groups: permissions.manager.edit_groups, permissions });
   } catch (err) {
     res.status(500).json({ error: err.message });
+  }
+});
+
+// ---------------- API: CUSTOM ROLES (admin) ----------------
+app.get("/api/roles", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    res.json({ roles: await db.listCustomRoles(req.user.orgId) });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+/** Returns { name, patch } or { error }. */
+function parseRoleBody(body, { requireName }) {
+  const b = rateCfg.isObj(body) ? body : {};
+  const out = { name: null, patch: {} };
+  if (requireName || b.name !== undefined) {
+    const r = validateRoleName(b.name);
+    if (r.error) return r;
+    out.name = r.name;
+  }
+  if (b.permissions !== undefined) {
+    const r = validateCustomPermissionPatch(b.permissions);
+    if (r.error) return r;
+    out.patch = r.patch;
+  }
+  if (!out.name && !Object.keys(out.patch).length) return { error: "Nothing to update" };
+  return out;
+}
+
+app.post("/api/roles", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const { name, patch, error } = parseRoleBody(req.body, { requireName: true });
+    if (error) return res.status(400).json({ error });
+    const role = await db.createCustomRole(req.user.orgId, name, patch);
+    notifyOrg(req.user.orgId);
+    res.json({ success: true, role });
+  } catch (err) {
+    sendWriteError(res, err);
+  }
+});
+
+app.patch("/api/roles/:id", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: "Invalid role id" });
+    const { name, patch, error } = parseRoleBody(req.body, { requireName: false });
+    if (error) return res.status(400).json({ error });
+    const role = await db.updateCustomRole(req.user.orgId, id, { name, patch });
+    if (!role) return res.status(404).json({ error: "Role not found" });
+    notifyOrg(req.user.orgId);
+    res.json({ success: true, role });
+  } catch (err) {
+    sendWriteError(res, err);
+  }
+});
+
+app.delete("/api/roles/:id", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: "Invalid role id" });
+    if (!(await db.deleteCustomRole(req.user.orgId, id))) return res.status(404).json({ error: "Role not found" });
+    notifyOrg(req.user.orgId);
+    res.json({ success: true });
+  } catch (err) {
+    sendWriteError(res, err);
+  }
+});
+
+/** Resolves an optional roleId from a body. Returns { roleId } or { status, error }. */
+async function resolveRoleId(orgId, raw) {
+  if (raw === null || raw === undefined) return { roleId: null };
+  const roleId = parsePositiveIntId(raw);
+  if (!roleId) return { status: 400, error: "Invalid role id" };
+  if (!(await db.getCustomRole(orgId, roleId))) return { status: 404, error: "Role not found" };
+  return { roleId };
+}
+
+app.put("/api/managers/:id/role", resolveUser, requireAdmin, async (req, res) => {
+  try {
+    const id = parsePositiveIntId(req.params.id);
+    if (!id) return res.status(400).json({ error: "Invalid manager id" });
+    if (req.body?.roleId === undefined) return res.status(400).json({ error: "roleId is required (null for Manager)" });
+    const r = await resolveRoleId(req.user.orgId, req.body.roleId);
+    if (r.error) return res.status(r.status).json({ error: r.error });
+    const manager = await db.setManagerRole(req.user.orgId, id, r.roleId);
+    if (!manager) return res.status(404).json({ error: "Manager not found" });
+    notifyOrg(req.user.orgId);
+    res.json({ success: true, manager });
+  } catch (err) {
+    sendWriteError(res, err);
   }
 });
 
@@ -2533,6 +2846,9 @@ app.get("/api/agents", resolveUser, async (req, res) => {
   try {
     if (req.user.role !== "admin" && req.user.role !== "manager") {
       return res.status(403).json({ error: "Forbidden" });
+    }
+    if (req.user.customRoleId != null && !(await userCan(req.user, "edit_groups"))) {
+      return permissionDenied(res, "edit_groups");
     }
     const agents = await db.listAgents(req.user.orgId);
     res.json(agents);
@@ -2751,11 +3067,14 @@ app.post("/api/managers", resolveUser, requireAdmin, async (req, res) => {
     if (existingUser) {
       return res.status(400).json({ error: "Username already exists" });
     }
+    const role = await resolveRoleId(req.user.orgId, req.body.roleId);
+    if (role.error) return res.status(role.status).json({ error: role.error });
     const hash = bcrypt.hashSync(password, 10);
-    const row = await db.createManager(digits, hash, user, req.user.orgId);
+    const row = await db.createManager(digits, hash, user, req.user.orgId, role.roleId);
     notifyOrg(req.user.orgId);
     res.json({ success: true, manager: row });
   } catch (err) {
+    if (err.code === "23503") return res.status(404).json({ error: "Role not found" });
     if (String(err.message).includes("unique") || err.code === "23505") {
       const detail = String(err.constraint || err.message || "");
       if (detail.includes("username")) {
@@ -3071,6 +3390,7 @@ app.delete("/api/superadmin/orgs/:id", requireSuperAdmin, async (req, res) => {
     }
     await db.deleteOrganization(id);
     groupOrgCache.clear();
+    parseflowWalletCache.delete(id);
     io.in(`org:${id}`).disconnectSockets(true);
     res.json({ success: true });
   } catch (err) {
@@ -3190,6 +3510,9 @@ if (process.env.WHATSAPP_STUB === "1") {
   });
 }
 
+const monitorBridge = createMonitorBridge();
+monitorBridge.mount(app, resolveUser, requireAdmin, denyImpersonation);
+
 // Global JSON error handler (prevents HTML stack traces on malformed JSON or oversized bodies)
 app.use((err, _req, res, _next) => {
   if (err?.type === "entity.parse.failed" || err instanceof SyntaxError) {
@@ -3230,6 +3553,7 @@ io.on("connection", (socket) => {
     httpServer.listen(process.env.PORT, () => {
       console.log(`🚀 Server running on port ${process.env.PORT}`);
       runRecovery().catch((err) => console.error("Startup recovery:", err.message));
+      monitorBridge.resume();
     });
   } catch (err) {
     console.error("❌ Failed to start server:", err && err.stack ? err.stack : err);

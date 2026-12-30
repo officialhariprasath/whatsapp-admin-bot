@@ -612,6 +612,19 @@ describe("in-app billing end-to-end API, ACL, multi-org isolation & edge cases",
         body: JSON.stringify({ groupCode: grpA, rates: { "2D": 11.5 } }),
       });
 
+      // The already generated bill keeps its rates until an SI is re-approved
+      const billFrozen = await api(`/api/sessions/${sessionAId}/final-bill`, {
+        headers: { "x-auth-token": adminToken },
+      });
+      assert.equal(billFrozen.body.report.rows.find((r) => r.ticket === "1D").rate, 10.4);
+      assert.equal(billFrozen.body.ratesOutdated, true);
+      const reapprove = await api(`/api/sessions/${sessionAId}/validation/3`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json", "x-auth-token": mgrToken },
+        body: JSON.stringify({ rows: [{ board: "A", no: "9", price: 12, set: 1 }] }),
+      });
+      assert.equal(reapprove.res.status, 200);
+
       const billOvr = await api(`/api/sessions/${sessionAId}/final-bill`, {
         headers: { "x-auth-token": adminToken },
       });

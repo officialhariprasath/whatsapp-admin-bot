@@ -18,6 +18,7 @@ const {
   buildValidatedWorkbook,
   aggregateKlReports,
   buildKlSummaryWorkbook,
+  siAccuracy,
 } = require("../kl-engine");
 
 const TEMPLATE_PATH = path.join(__dirname, "..", "template_excel", "lottery_output.xlsm");
@@ -422,5 +423,33 @@ describe("kl-engine: parseModelWorkbook & buildValidatedWorkbook round-trip", ()
     const xlsxBuf = buildKlSummaryWorkbook(summary);
     const wb = XLSX.read(xlsxBuf, { type: "buffer" });
     assert.deepEqual(wb.SheetNames, ["Summary_By_Group", "Summary_By_Ticket", "Slot_Breakdown"]);
+
+    assert.equal(summary.bySession[0].correctSi, 4);
+    assert.equal(summary.bySession[0].accuracyPct, 80);
+    assert.equal(summary.bySession[1].accuracyPct, 100);
+    assert.equal(summary.overall.reviewedSi, 10, "accuracy counts every approved SI, including in-progress sessions");
+    assert.equal(summary.overall.correctSi, 9);
+    assert.equal(summary.overall.editedSi, 1);
+    assert.equal(summary.overall.accuracyPct, 90);
+
+    const groupSheet = XLSX.utils.sheet_to_json(wb.Sheets.Summary_By_Group, { header: 1 });
+    const header = groupSheet[0];
+    assert.equal(groupSheet[1][header.indexOf("Correct SI")], 4);
+    assert.equal(groupSheet[1][header.indexOf("Accuracy %")], 80);
+    assert.equal(groupSheet[1][header.indexOf("Result")], "0004", "Result stays text with leading zeros");
+    const totalRow = groupSheet[groupSheet.length - 1];
+    assert.equal(totalRow[0], "TOTAL");
+    assert.equal(totalRow[header.indexOf("Accuracy %")], 90);
+    assert.equal(totalRow[header.indexOf("Qty")], 7);
+  });
+
+  it("siAccuracy: correct = approved without edits; % of reviewed SIs", () => {
+    assert.deepEqual(siAccuracy({ approvedSi: 50, editedSi: 4 }), { reviewed: 50, edited: 4, correct: 46, percent: 92 });
+    assert.equal(siAccuracy({ approvedSi: 3, editedSi: 1 }).percent, 66.7, "one decimal");
+    assert.equal(siAccuracy({ approvedSi: 0, editedSi: 0 }).percent, null, "nothing reviewed yet -> no %");
+    assert.equal(siAccuracy({}).percent, null);
+    assert.deepEqual(siAccuracy({ approvedSi: 2, editedSi: 5 }), { reviewed: 2, edited: 2, correct: 0, percent: 0 }, "edited can never exceed approved");
+    assert.equal(siAccuracy({ approvedSi: "7", editedSi: "0" }).percent, 100, "numeric strings from PG");
+    assert.equal(siAccuracy({ approvedSi: -3, editedSi: -1 }).percent, null, "negative counts treated as zero");
   });
 });

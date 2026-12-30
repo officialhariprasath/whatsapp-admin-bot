@@ -34,6 +34,33 @@
     return BOARD_DIGITS[String(board || "").trim()] || 4;
   }
 
+  const PRICE_BANDS_BY_FAMILY = {
+    1: ["1D"], 2: ["2D"], 3: ["3D_10", "3D_25", "3D_30", "3D_60"], 4: ["4D_20", "4D_60", "4D_100"],
+  };
+  function priceBandsFor(board, bands) {
+    if (!bands || !VALID_BOARDS.includes(board)) return [];
+    return (PRICE_BANDS_BY_FAMILY[expectedDigitsForBoard(board)] || []).map((b) => bands[b]).filter(Boolean);
+  }
+  /** True when a valid row would be left out of the bill because its price fits no range. */
+  function priceOutOfRange(r, bands) {
+    const board = String(r?.board ?? "").trim();
+    const list = priceBandsFor(board, bands);
+    if (!list.length || !/^\d+$/.test(String(r?.no ?? "").trim())) return false;
+    const num = (v) => parseFloat(String(v ?? "").replace(/\s+/g, "")) || 0;
+    const price = num(r.price);
+    if (price <= 0 || num(r.set) <= 0) return false;
+    return !list.some((b) => price >= b.minPrice && price <= b.maxPrice);
+  }
+  function priceWarningHtml(rows, bands) {
+    const out = [];
+    rows.forEach((r, i) => {
+      if (!priceOutOfRange(r, bands)) return;
+      const allowed = priceBandsFor(String(r.board).trim(), bands).map((b) => `${b.minPrice}–${b.maxPrice}`).join(", ");
+      out.push(`<div>Row ${i + 1}: price ${esc(r.price)} is outside the allowed ranges (${esc(allowed)}) and will not be counted in the bill.</div>`);
+    });
+    return out.length ? `<div class="kl-rate-warning" role="status">${out.join("")}</div>` : "";
+  }
+
   function rowNeedsFix(r) {
     const b = String(r?.board || "").trim();
     const n = String(r?.no || "").trim();
@@ -78,8 +105,59 @@
    * Renders role-appropriate In-App Billing action buttons for a session row/card.
    * Accepts both raw DB session objects (`id`, `model_excel_path`) and dashboard-map rows (`session_id`, `has_model_excel`).
    */
-  function renderSessionBillingActionsHtml(session, { role = "admin", dateStr = "" } = {}) {
+  const DEFAULT_ROLE_PERMS = {
+    manager: {
+      excel_download: true,
+      model_upload: true,
+      validate: true,
+      slot_results: true,
+      final_bill: true,
+      validated_excel: true,
+      bill_upload: true,
+      bill_view: true,
+    },
+    agent: { final_bill: true, bill_view: true },
+  };
+
+  /** Effective permission map for `role`; `perms` from /api/me overrides the role defaults. Admin is always allowed. */
+  function effectivePerms(role, perms) {
+    if (role === "admin") return new Proxy({}, { get: () => true });
+    return { ...(DEFAULT_ROLE_PERMS[role] || {}), ...(perms || {}) };
+  }
+
+  let billingPermsCtx = effectivePerms("admin");
+
+  /** Pages call this after /api/me so modals only offer actions the server will allow. */
+  function setBillingPermissions(role, perms) {
+    billingPermsCtx = effectivePerms(role, perms);
+  }
+
+  function canBilling(key) {
+    return Boolean(billingPermsCtx[key]);
+  }
+
+  /** Same rule as kl-engine siAccuracy: approved SIs that were never edited count as correct. */
+  function siAccuracyText(session) {
+    const reviewed = Math.max(0, Number(session?.approved_si ?? session?.approvedSi) || 0);
+    if (!reviewed) return "";
+    const edited = Math.min(reviewed, Math.max(0, Number(session?.edited_si ?? session?.editedSi) || 0));
+    const correct = reviewed - edited;
+    const pct = Math.round((correct / reviewed) * 1000) / 10;
+    return `${pct}% correct (${correct}/${reviewed})`;
+  }
+
+  function siAccuracyBadgeHtml(session) {
+    const text = siAccuracyText(session);
+    if (!text) return "";
+    const edited = Math.max(0, Number(session?.edited_si ?? session?.editedSi) || 0);
+    return `<span class="kl-accuracy-badge" title="SIs approved without any edit = correct. Edited: ${edited}">
+      <i class="fa-solid fa-bullseye"></i> ${esc(text)}
+    </span>`;
+  }
+
+  function renderSessionBillingActionsHtml(session, { role = "admin", dateStr = "", perms = null } = {}) {
     if (!session) return "";
+    const can = effectivePerms(role, perms);
     const sid = session.id ?? session.session_id;
     if (!sid) return "";
 
@@ -92,10 +170,19 @@
     const slot = session.slot || "";
     const hasLegacyBill = Boolean(session.has_bill || session.bill_image_path);
 
-    // Agent view: strictly Final Bill view + PNG download (when result ready) or legacy manual bill image — NEVER Excel or Validation
-    if (role === "agent") {
+    const legacyBillButtons = () => [
+      `<button type="button" class="btn btn-primary btn-sm" data-bill-action="legacy-bill-view" data-session-id="${sid}">
+        <i class="fa-regular fa-image"></i> View Bill
+      </button>`,
+      `<button type="button" class="btn btn-outline btn-sm" data-bill-action="legacy-bill-download" data-session-id="${sid}">
+        <i class="fa-solid fa-download"></i> Download Bill
+      </button>`,
+    ];
+
+    // Read-only view (agent defaults): Final Bill + PNG when validated, else the manual bill image.
+    if (!can.model_upload && !can.validate) {
       const parts = [];
-      if (isValidated) {
+      if (isValidated && can.final_bill) {
         parts.push(
           `<button type="button" class="btn btn-primary btn-sm" data-bill-action="final-bill" data-session-id="${sid}">
             <i class="fa-solid fa-receipt"></i> View Bill${slotResult ? ` (${esc(slotResult)})` : ""}
@@ -108,65 +195,88 @@
             </button>`
           );
         }
-      } else if (hasLegacyBill) {
+      } else if (hasLegacyBill && can.bill_view && role === "agent") {
+        parts.push(...legacyBillButtons());
+      }
+      if (isValidated && !slotResult && slot && can.slot_results) {
         parts.push(
-          `<button type="button" class="btn btn-primary btn-sm" data-bill-action="legacy-bill-view" data-session-id="${sid}">
-            <i class="fa-regular fa-image"></i> View Bill
-          </button>`,
-          `<button type="button" class="btn btn-outline btn-sm" data-bill-action="legacy-bill-download" data-session-id="${sid}">
-            <i class="fa-solid fa-download"></i> Download Bill
+          `<button type="button" class="btn btn-outline btn-sm kl-btn-warn" data-bill-action="set-slot-result" data-slot="${esc(slot)}" data-date="${esc(dateStr || session.session_date || "")}">
+            <i class="fa-solid fa-trophy"></i> Enter ${esc(slot)} Result
           </button>`
         );
       }
+      if (isValidated && can.validated_excel) {
+        parts.push(
+          `<button type="button" class="btn btn-outline btn-sm" data-bill-action="validated-excel" data-session-id="${sid}" title="Download Validated .xlsm">
+            <i class="fa-solid fa-file-excel"></i> Validated .xlsm
+          </button>`
+        );
+      }
+      if (parts.length) parts.push(siAccuracyBadgeHtml(session));
       return parts.length ? `<div class="kl-session-actions">${parts.join("")}</div>` : "";
     }
 
-    // Admin & Manager view
+    // Billing operator view (admin, and managers/agents allowed to upload or validate)
     if (isActive) return "";
     const btns = [];
+    const reuploadBtn = () =>
+      `<button type="button" class="btn btn-ghost btn-sm" data-bill-action="model-upload" data-session-id="${sid}" data-has-approved="${approvedSi > 0 ? "1" : "0"}" title="Re-upload Kaggle _BILL.xlsm">
+        <i class="fa-solid fa-rotate"></i> Re-upload
+      </button>`;
 
     if (!hasModel) {
-      btns.push(
+      if (can.model_upload) btns.push(
         `<button type="button" class="btn btn-outline btn-sm" data-bill-action="model-upload" data-session-id="${sid}" data-has-approved="0">
           <i class="fa-solid fa-file-arrow-up"></i> Upload Model Excel
         </button>`
       );
     } else if (!isValidated) {
-      btns.push(
-        `<button type="button" class="btn btn-primary btn-sm" data-bill-action="validate" data-session-id="${sid}">
-          <i class="fa-solid fa-list-check"></i> Validate (${approvedSi}/${totalSi})
-        </button>`,
-        `<button type="button" class="btn btn-ghost btn-sm" data-bill-action="model-upload" data-session-id="${sid}" data-has-approved="${approvedSi > 0 ? "1" : "0"}" title="Re-upload Kaggle _BILL.xlsm">
-          <i class="fa-solid fa-rotate"></i> Re-upload
-        </button>`
-      );
+      if (can.validate) {
+        btns.push(
+          `<button type="button" class="btn btn-primary btn-sm" data-bill-action="validate" data-session-id="${sid}">
+            <i class="fa-solid fa-list-check"></i> Validate (${approvedSi}/${totalSi})
+          </button>`
+        );
+      }
+      if (can.model_upload) btns.push(reuploadBtn());
     } else {
-      if (!slotResult && slot) {
+      if (!slotResult && slot && can.slot_results) {
         btns.push(
           `<button type="button" class="btn btn-outline btn-sm kl-btn-warn" data-bill-action="set-slot-result" data-slot="${esc(slot)}" data-date="${esc(dateStr || session.session_date || "")}">
             <i class="fa-solid fa-trophy"></i> Enter ${esc(slot)} Result
           </button>`
         );
       }
-      btns.push(
-        `<button type="button" class="btn btn-primary btn-sm" data-bill-action="final-bill" data-session-id="${sid}">
-          <i class="fa-solid fa-receipt"></i> Final Bill${slotResult ? ` (${esc(slotResult)})` : ""}
-        </button>`,
-        `<button type="button" class="btn btn-outline btn-sm" data-bill-action="final-bill-png" data-session-id="${sid}" title="Download Final Bill PNG">
-          <i class="fa-solid fa-image"></i> PNG
-        </button>`,
-        `<button type="button" class="btn btn-outline btn-sm" data-bill-action="validated-excel" data-session-id="${sid}" title="Download Validated .xlsm">
-          <i class="fa-solid fa-file-excel"></i> Validated .xlsm
-        </button>`,
-        `<button type="button" class="btn btn-ghost btn-sm" data-bill-action="validate" data-session-id="${sid}" title="Review or edit validated SIs">
-          <i class="fa-solid fa-check-double"></i> SIs (${approvedSi}/${totalSi})
-        </button>`,
-        `<button type="button" class="btn btn-ghost btn-sm" data-bill-action="model-upload" data-session-id="${sid}" data-has-approved="${approvedSi > 0 ? "1" : "0"}" title="Re-upload Kaggle _BILL.xlsm">
-          <i class="fa-solid fa-rotate"></i> Re-upload
-        </button>`
-      );
+      if (can.final_bill) {
+        btns.push(
+          `<button type="button" class="btn btn-primary btn-sm" data-bill-action="final-bill" data-session-id="${sid}">
+            <i class="fa-solid fa-receipt"></i> Final Bill${slotResult ? ` (${esc(slotResult)})` : ""}
+          </button>`,
+          `<button type="button" class="btn btn-outline btn-sm" data-bill-action="final-bill-png" data-session-id="${sid}" title="Download Final Bill PNG">
+            <i class="fa-solid fa-image"></i> PNG
+          </button>`
+        );
+      }
+      if (can.validated_excel) {
+        btns.push(
+          `<button type="button" class="btn btn-outline btn-sm" data-bill-action="validated-excel" data-session-id="${sid}" title="Download Validated .xlsm">
+            <i class="fa-solid fa-file-excel"></i> Validated .xlsm
+          </button>`
+        );
+      }
+      if (can.validate) {
+        btns.push(
+          `<button type="button" class="btn btn-ghost btn-sm" data-bill-action="validate" data-session-id="${sid}" title="Review or edit validated SIs">
+            <i class="fa-solid fa-check-double"></i> SIs (${approvedSi}/${totalSi})
+          </button>`
+        );
+      }
+      if (can.model_upload) btns.push(reuploadBtn());
     }
+    if (role === "agent" && hasLegacyBill && can.bill_view && !isValidated) btns.push(...legacyBillButtons());
 
+    if (!btns.length) return "";
+    btns.push(siAccuracyBadgeHtml(session));
     return `<div class="kl-session-actions">${btns.join("")}</div>`;
   }
 
@@ -205,7 +315,7 @@
       <div class="kl-slot-results-bar">
         <div class="kl-srb-label">
           <i class="fa-solid fa-trophy"></i>
-          <span>Draw Results (${esc(dateStr)})</span>
+          <span>Draw Results<span class="kl-srb-date"> (${esc(dateStr)})</span></span>
         </div>
         <div class="kl-srb-pills">${pills}</div>
       </div>
@@ -442,7 +552,7 @@
           );
         }
         if (typeof onUploaded === "function") await onUploaded(result);
-        if (autoOpenValidation && result.totalSi > 0) {
+        if (autoOpenValidation && result.totalSi > 0 && canBilling("validate")) {
           openValidationWorkspace(sessionId, { apiFetch, showToast, onUpdated: onUploaded });
         }
       } catch (err) {
@@ -539,10 +649,15 @@
         editing: false,
         draftRows: [],
         saving: false,
+        priceBands: payload.priceBands || null,
+        ratesOutdated: Boolean(payload.ratesOutdated),
       };
 
+      const outOfRangeItems = () =>
+        state.items.filter((it) => activeRowsForItem(it).some((r) => priceOutOfRange(r, state.priceBands)));
+
       function getFiltered() {
-        return filterValidationItems(state.items, state.filter);
+        return state.filter === "range" ? outOfRangeItems() : filterValidationItems(state.items, state.filter);
       }
 
       function getCurrentItem() {
@@ -590,6 +705,8 @@
           { key: "na", label: `Needs Fix / Na (${counts.na})` },
           { key: "edited", label: `Edited (${counts.edited})` },
         ];
+        const outCount = outOfRangeItems().length;
+        if (outCount || state.filter === "range") filterDefs.push({ key: "range", label: `Price out of range (${outCount})` });
         const filtersEl = modal.querySelector("#klValFilters");
         filtersEl.innerHTML = filterDefs
           .map(
@@ -619,17 +736,27 @@
                 <i class="fa-solid fa-circle-check"></i>
                 <strong>All ${sess.total_si} SIs validated!</strong>
                 <span>${state.slotResult ? `Result: ${esc(state.slotResult)}` : "Enter draw result to calculate prizes."}</span>
+                ${siAccuracyBadgeHtml(sess)}
               </div>
               <div class="kl-val-done-actions">
                 ${
-                  !state.slotResult
+                  !state.slotResult && canBilling("slot_results")
                     ? `<button type="button" class="btn btn-outline btn-sm" id="klBannerSetResBtn"><i class="fa-solid fa-trophy"></i> Set ${esc(sess.slot)} Result</button>`
                     : ""
                 }
-                <button type="button" class="btn btn-outline btn-sm" id="klBannerDlXlsmBtn"><i class="fa-solid fa-file-excel"></i> Validated .xlsm</button>
-                <button type="button" class="btn btn-primary btn-sm" id="klBannerViewBillBtn"><i class="fa-solid fa-receipt"></i> View Final Bill</button>
+                ${
+                  canBilling("validated_excel")
+                    ? `<button type="button" class="btn btn-outline btn-sm" id="klBannerDlXlsmBtn"><i class="fa-solid fa-file-excel"></i> Validated .xlsm</button>`
+                    : ""
+                }
+                ${
+                  canBilling("final_bill")
+                    ? `<button type="button" class="btn btn-primary btn-sm" id="klBannerViewBillBtn"><i class="fa-solid fa-receipt"></i> View Final Bill</button>`
+                    : ""
+                }
               </div>
             </div>
+            ${state.ratesOutdated ? `<div class="kl-rate-warning"><i class="fa-solid fa-lock"></i> This bill uses the older rates it was generated with. Approving any SI again will recalculate it with the current rates.</div>` : ""}
           `;
           const setResBtn = bannerEl.querySelector("#klBannerSetResBtn");
           if (setResBtn) {
@@ -647,13 +774,16 @@
                 },
               });
           }
-          bannerEl.querySelector("#klBannerDlXlsmBtn").onclick = () =>
-            downloadValidatedExcel(sess.id, { apiFetch, showToast, getToken });
-          bannerEl.querySelector("#klBannerViewBillBtn").onclick = () => {
-            if (window.openFinalBillModal) {
-              window.openFinalBillModal(sess.id, { apiFetch, showToast });
-            }
-          };
+          const dlXlsmBtn = bannerEl.querySelector("#klBannerDlXlsmBtn");
+          if (dlXlsmBtn) dlXlsmBtn.onclick = () => downloadValidatedExcel(sess.id, { apiFetch, showToast, getToken });
+          const viewBillBtn = bannerEl.querySelector("#klBannerViewBillBtn");
+          if (viewBillBtn) {
+            viewBillBtn.onclick = () => {
+              if (window.openFinalBillModal) {
+                window.openFinalBillModal(sess.id, { apiFetch, showToast });
+              }
+            };
+          }
         } else {
           bannerEl.innerHTML = "";
         }
@@ -774,7 +904,15 @@
               </thead>
               <tbody>${trs}</tbody>
             </table>
+            <div id="klPriceWarn">${priceWarningHtml(rows, state.priceBands)}</div>
           `;
+
+          rowsWrap.oninput = rowsWrap.onchange = state.editing
+            ? () => {
+                syncDraftFromDom();
+                rowsWrap.querySelector("#klPriceWarn").innerHTML = priceWarningHtml(state.draftRows, state.priceBands);
+              }
+            : null;
 
           if (state.editing) {
             rowsWrap.querySelectorAll(".kl-inp-board").forEach((sel) => {
@@ -856,21 +994,41 @@
           if (!confirmNa) return;
         }
 
+        const askReprice = () => window.confirm("Approving will recalculate this bill with the current rates and prizes. Continue?");
+        let confirmReprice = false;
+        if (state.ratesOutdated) {
+          if (!askReprice()) return;
+          confirmReprice = true;
+        }
+
         const nextSiCandidate = idxBefore < listBefore.length - 1 ? listBefore[idxBefore + 1].si_no : null;
 
         state.saving = true;
         render();
         try {
-          const r = await doFetch(`/api/sessions/${state.session.id}/validation/${item.si_no}`, {
+          const send = () => doFetch(`/api/sessions/${state.session.id}/validation/${item.si_no}`, {
             method: "PUT",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
               rows: candidateRows,
               wasEdited: state.editing,
               confirmNa,
+              confirmReprice,
             }),
           });
-          const data = await r.json().catch(() => ({}));
+          let r = await send();
+          let data = await r.json().catch(() => ({}));
+          if (r.status === 409 && data.code === "REPRICE_CONFIRM_REQUIRED") {
+            state.ratesOutdated = true;
+            if (!askReprice()) {
+              state.saving = false;
+              render();
+              return;
+            }
+            confirmReprice = true;
+            r = await send();
+            data = await r.json().catch(() => ({}));
+          }
           if (!r.ok) throw new Error(data.error || "Approval failed");
 
           const targetIdx = state.items.findIndex((x) => x.si_no === item.si_no);
@@ -885,6 +1043,7 @@
           state.editing = false;
           state.draftRows = [];
           state.saving = false;
+          state.ratesOutdated = false;
 
           if (nextSiCandidate !== null) {
             state.currentSiNo = nextSiCandidate;
@@ -1044,6 +1203,7 @@
 
   const exported = {
     VALID_BOARDS,
+    priceOutOfRange,
     todayIndiaIso,
     expectedDigitsForBoard,
     computeValidationFilterCounts,
@@ -1051,6 +1211,8 @@
     canAdvanceNextSi,
     renderSessionBillingActionsHtml,
     renderSlotResultsBarHtml,
+    setBillingPermissions,
+    siAccuracyText,
     openSlotResultModal,
     chooseReuploadModeModal,
     triggerModelExcelUpload,

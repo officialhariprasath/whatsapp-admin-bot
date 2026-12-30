@@ -41,9 +41,11 @@
         <a href="#" data-tab="sessions" onclick="switchTab('sessions', this); closeSidebar();"><i class="fa-solid fa-clock-rotate-left"></i> All Sessions</a>
         <a href="#" class="js-admin-only" data-tab="klreport" onclick="switchTab('klreport', this); closeSidebar();"><i class="fa-solid fa-file-invoice-dollar"></i> KL Report</a>
         <a href="#" data-tab="settings" onclick="switchTab('settings', this); closeSidebar();"><i class="fa-solid fa-gear"></i> Settings</a>
+        <div class="sidebar-section-label js-admin-only">WhatsApp Monitoring</div>
+        <a href="#" class="js-admin-only" data-tab="msgmonitor" onclick="switchTab('msgmonitor', this); closeSidebar();"><i class="fa-solid fa-shield-halved" aria-hidden="true"></i> Message Monitor</a>
       </nav>
       <div class="sidebar-footer">
-        <button class="btn btn-danger btn-sm" onclick="logout()"><i class="fa-solid fa-right-from-bracket"></i> Logout</button>
+        <button class="btn btn-danger btn-sm" onclick="if (settleGroupMembers()) logout()"><i class="fa-solid fa-right-from-bracket"></i> Logout</button>
         <small>v2.0.0</small>
       </div>
     </aside>
@@ -56,12 +58,28 @@
           <button type="button" class="mobile-menu-btn" onclick="toggleSidebar()" aria-label="Open menu">
             <i class="fa-solid fa-bars"></i>
           </button>
-          <div>
+          <button type="button" class="icon-btn group-only" onclick="closeGroupSlotsPage()" aria-label="Back to groups" title="Back to groups"><i class="fa-solid fa-arrow-left" aria-hidden="true"></i></button>
+          <div class="group-only group-topbar-title">
+            <h2 id="groupSlotPageTitle">Group</h2>
+            <span class="page-greeting" id="groupPageSummary" aria-live="polite"></span>
+          </div>
+          <div class="group-hide">
             <h2 id="pageTitle">Dashboard</h2>
             <span class="page-greeting" id="pageGreeting">Operations overview</span>
           </div>
         </div>
         <div class="topbar-actions">
+          <div class="group-only group-date" id="groupDateNav" role="group" aria-label="Choose day">
+            <button type="button" class="group-date-today" data-day-step="0" onclick="stepGroupDate(0)" hidden>Today</button>
+            <div class="group-date-box">
+              <button type="button" data-day-step="-1" onclick="stepGroupDate(-1)" aria-label="Previous day" title="Previous day"><i class="fa-solid fa-chevron-left" aria-hidden="true"></i></button>
+              <input type="date" id="groupSlotPageDate" aria-label="Date" required onchange="reloadSubpage()">
+              <button type="button" data-day-step="1" onclick="stepGroupDate(1)" aria-label="Next day" title="Next day"><i class="fa-solid fa-chevron-right" aria-hidden="true"></i></button>
+            </div>
+          </div>
+          <button type="button" class="icon-btn monitor-top monitor-top--compact" id="monitorTopBtn" aria-haspopup="dialog" aria-controls="monitorModal" aria-label="WhatsApp connection">
+            <i class="fa-brands fa-whatsapp" aria-hidden="true"></i> <span id="monitorTopLabel" hidden></span>
+          </button>
           <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle theme" title="Theme">
             <i class="fa-solid fa-moon"></i>
           </button>
@@ -79,27 +97,73 @@
         </div>
       </div>
 
-      <!-- Full in-app page: /group/CODE/slots -->
+      <!-- Full in-app page: /group/CODE -->
       <div id="page-group-slots" class="app-subpage" hidden>
-        <div class="card group-slots-intro">
-          <div class="group-slots-toolbar-inner">
-            <button type="button" class="btn btn-secondary btn-sm" onclick="closeGroupSlotsPage()">
-              <i class="fa-solid fa-arrow-left"></i> Back
-            </button>
-            <div class="group-slots-heading">
-              <h3 id="groupSlotPageTitle">Group · time slots</h3>
-              <label class="group-slot-date-label">
-                <span>Date</span>
-                <input type="date" id="groupSlotPageDate" onchange="reloadGroupSlotsPage()">
-              </label>
+        <div class="group-page-bar">
+          <nav class="group-page-tabs" id="groupPageTabs" aria-label="Group sections">
+            <button type="button" class="group-page-tab active" data-group-view="slots" aria-pressed="true" onclick="switchGroupView('slots')"><i class="fa-solid fa-clock" aria-hidden="true"></i> Time slots</button>
+            <button type="button" class="group-page-tab" data-group-view="rates" aria-pressed="false" onclick="switchGroupView('rates')"><i class="fa-solid fa-sliders" aria-hidden="true"></i> Rates &amp; prizes</button>
+            <button type="button" class="group-page-tab" data-group-view="members" aria-pressed="false" onclick="switchGroupView('members')"><i class="fa-solid fa-user-group" aria-hidden="true"></i> Members</button>
+          </nav>
+          <div class="group-page-actions">
+            <button type="button" class="btn btn-secondary btn-sm" id="groupPageEdit" onclick="editCurrentGroup()" aria-label="Edit group" title="Edit group"><i class="fa-solid fa-pen" aria-hidden="true"></i> Edit group</button>
+            <button type="button" class="btn btn-sm group-page-delete" id="groupPageDelete" onclick="deleteCurrentGroup()" aria-label="Delete group" title="Delete group"><i class="fa-solid fa-trash-can" aria-hidden="true"></i><span>Delete</span></button>
+          </div>
+        </div>
+        <div id="groupPageSlots">
+          <div id="groupSlotsResultsBar"></div>
+          <div id="groupSlotCards" class="slot-card-grid"></div>
+        </div>
+        <section id="groupPageMembers" aria-label="Members" hidden></section>
+        <section id="groupPageRates" aria-label="Rates and prizes" hidden>
+          <div class="card">
+            <div class="card-body">
+              <p class="agents-settings-help">Values you don't change here follow the organisation default. Bills already generated keep their old values.</p>
+              <div id="groupPageRatesBody"></div>
             </div>
           </div>
-          <p class="group-slots-sub">
-            One card per time slot for the selected day. Upload Kaggle Model Excel, validate SIs in-app, and view or download Final Bills.
-          </p>
+        </section>
+      </div>
+
+      <!-- Full in-app page: /agent/ID and /manager/ID -->
+      <div id="page-person" class="app-subpage" hidden>
+        <div class="group-page-bar">
+          <nav class="group-page-tabs" aria-label="Sections">
+            <button type="button" class="group-page-tab active" data-person-view="overview" aria-pressed="true" onclick="switchPersonView('overview')"><i class="fa-solid fa-gauge" aria-hidden="true"></i> Overview</button>
+            <button type="button" class="group-page-tab" data-person-view="groups" aria-pressed="false" onclick="switchPersonView('groups')"><i class="fa-solid fa-users" aria-hidden="true"></i> Manage groups</button>
+          </nav>
+          <div class="group-page-actions" id="personActions">
+            <button type="button" class="btn btn-secondary btn-sm" id="personReset" onclick="resetCurrentPerson()"><i class="fa-solid fa-key" aria-hidden="true"></i> Reset password</button>
+            <button type="button" class="btn btn-sm group-page-delete" id="personDelete" onclick="deleteCurrentPerson()"><i class="fa-solid fa-trash-can" aria-hidden="true"></i><span>Delete</span></button>
+          </div>
         </div>
-        <div id="groupSlotsResultsBar"></div>
-        <div id="groupSlotCards" class="slot-card-grid"></div>
+        <div id="personOverview">
+          <p class="empty" id="personLoading">Loading…</p>
+          <div class="kl-slot-results-bar" id="personError" role="alert" hidden><span class="muted">Could not load these details.</span><button type="button" class="btn btn-secondary btn-sm" onclick="reloadPersonPage()">Retry</button></div>
+          <div id="personBody" hidden>
+            <dl class="card slot-card-facts person-facts" id="personMeta"></dl>
+            <div class="stats-grid person-stats" id="personStats"></div>
+            <div class="groups-desktop">
+              <div class="card">
+                <div class="card-header">
+                  <h3><i class="fa-solid fa-users"></i> Assigned groups <span class="chip" id="personGroupCount">0</span></h3>
+                  <button type="button" class="btn btn-secondary btn-sm" id="personEditGroups" onclick="switchPersonView('groups')"><i class="fa-solid fa-pen" aria-hidden="true"></i> Edit groups</button>
+                </div>
+                <div class="table-responsive">
+                  <table class="data-table">
+                    <thead><tr><th>Group</th><th>Time slots</th><th>Sessions</th><th>Active</th><th>Excel ready</th><th>Messages</th></tr></thead>
+                    <tbody id="personGroupTable"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+            <div class="groups-mobile">
+              <h3 class="person-groups-title">Assigned groups</h3>
+              <div id="personGroupCards" class="entity-card-grid"></div>
+            </div>
+          </div>
+        </div>
+        <section id="personGroups" aria-label="Manage groups" hidden></section>
       </div>
 
       <div id="mainTabsBundle">
@@ -135,6 +199,13 @@
               <p>Messages Today</p>
             </div>
           </div>
+          <button type="button" class="stat-card stat-card--link js-admin-only" id="statCreditsCard" data-tone="muted" onclick="openParseflowSettings()" title="ParseFlow credits & plans">
+            <div class="stat-icon bg-teal"><i class="fa-solid fa-coins"></i></div>
+            <div class="stat-info">
+              <h3 id="statCredits">—</h3>
+              <p id="statCreditsDetail">ParseFlow credits</p>
+            </div>
+          </button>
         </div>
 
         <div class="card">
@@ -384,6 +455,10 @@
                 <div class="stat-icon bg-green"><i class="fa-solid fa-scale-balanced"></i></div>
                 <div class="stat-info"><h3 id="klStatBalance">0</h3><p>Net Balance</p></div>
               </div>
+              <div class="stat-card">
+                <div class="stat-icon bg-blue"><i class="fa-solid fa-bullseye"></i></div>
+                <div class="stat-info"><h3 id="klStatAccuracy">—</h3><p id="klStatAccuracyDetail">SI accuracy (approved without edits)</p></div>
+              </div>
             </div>
           </div>
         </div>
@@ -399,6 +474,7 @@
                   <th>Group</th>
                   <th>Result</th>
                   <th>Validation</th>
+                  <th class="kl-col-num">Accuracy</th>
                   <th class="kl-col-num">Qty</th>
                   <th class="kl-col-num">T.Rate</th>
                   <th class="kl-col-num">Prize</th>
@@ -407,7 +483,7 @@
                 </tr>
               </thead>
               <tbody id="klRepBySessionTable">
-                <tr><td colspan="10" class="empty">Select dates to load KL Report.</td></tr>
+                <tr><td colspan="11" class="empty">Select dates to load KL Report.</td></tr>
               </tbody>
             </table>
           </div>
@@ -463,82 +539,101 @@
       <!-- Agents Tab (admin) -->
       <section id="tab-agents" class="tab js-admin-only">
         <div class="page-toolbar">
-          <p class="page-toolbar-hint">Tap an agent card to view assigned groups and today’s stats.</p>
+          <div class="search-box">
+            <i class="fa-solid fa-search" aria-hidden="true"></i>
+            <input type="text" id="agentsSearch" placeholder="Search name, number or group" aria-label="Search agents" autocomplete="off" oninput="renderPeople('agents')">
+          </div>
           <button type="button" class="btn btn-primary" onclick="openCreateAgentModal()">
             <i class="fa-solid fa-plus"></i> Create agent
           </button>
         </div>
-        <div id="agentsCards" class="entity-card-grid">
-          <p class="empty">Loading agents…</p>
-        </div>
-        <table class="sr-only" aria-hidden="true"><tbody id="agentsAdminTable"></tbody></table>
-
-        <div class="card" id="agentDetailCard" hidden>
-          <div class="card-header">
-            <h3 id="agentDetailTitle">Agent details</h3>
-            <input type="date" id="agentDetailDate" onchange="reloadSelectedAgentDetail()">
-          </div>
-          <div class="agents-settings-wrap no-top-pad">
-            <div class="agent-detail-meta" id="agentDetailMeta"></div>
-            <div class="stats-grid" id="agentDetailSummary"></div>
-            <h4 class="agent-detail-subtitle">Assigned groups</h4>
+        <div class="groups-desktop">
+          <div class="card">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-user-shield"></i> All Agents <span class="chip" id="agentsCount">0</span></h3>
+            </div>
             <div class="table-responsive">
               <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Group</th>
-                    <th>Time slots</th>
-                    <th>Sessions</th>
-                    <th>Active</th>
-                    <th>Excel ready</th>
-                    <th>Messages</th>
-                  </tr>
-                </thead>
-                <tbody id="agentDetailGroups">
-                  <tr><td colspan="6" class="empty">Select an agent</td></tr>
-                </tbody>
+                <thead><tr><th>Name</th><th>Phone</th><th>Groups</th><th>Created</th><th>Actions</th></tr></thead>
+                <tbody id="agentsTable"><tr><td colspan="5" class="empty">Loading...</td></tr></tbody>
               </table>
             </div>
           </div>
+        </div>
+        <div id="agentsCards" class="entity-card-grid groups-mobile">
+          <p class="empty">Loading agents…</p>
         </div>
       </section>
 
       <!-- Managers Tab (admin) -->
       <section id="tab-managers" class="tab js-admin-only">
         <div class="page-toolbar">
-          <p class="page-toolbar-hint">Tap a manager card to view assigned groups and today’s stats.</p>
+          <div class="search-box">
+            <i class="fa-solid fa-search" aria-hidden="true"></i>
+            <input type="text" id="managersSearch" placeholder="Search name, number, group or role" aria-label="Search managers" autocomplete="off" oninput="renderPeople('managers')">
+          </div>
           <button type="button" class="btn btn-primary" onclick="openCreateManagerModal()">
             <i class="fa-solid fa-plus"></i> Create manager
           </button>
         </div>
-        <div id="managersCards" class="entity-card-grid">
-          <p class="empty">Loading managers…</p>
-        </div>
-        <div class="card" id="managerDetailCard" hidden>
-          <div class="card-header">
-            <h3 id="managerDetailTitle">Manager details</h3>
-            <input type="date" id="managerDetailDate" onchange="reloadSelectedManagerDetail()">
-          </div>
-          <div class="agents-settings-wrap no-top-pad">
-            <div class="agent-detail-meta" id="managerDetailMeta"></div>
-            <div class="stats-grid" id="managerDetailSummary"></div>
-            <h4 class="agent-detail-subtitle">Assigned groups</h4>
+        <div class="groups-desktop">
+          <div class="card">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-user-tie"></i> All Managers <span class="chip" id="managersCount">0</span></h3>
+            </div>
             <div class="table-responsive">
               <table class="data-table">
-                <thead>
-                  <tr>
-                    <th>Group</th>
-                    <th>Time slots</th>
-                    <th>Sessions</th>
-                    <th>Active</th>
-                    <th>Excel ready</th>
-                    <th>Messages</th>
-                  </tr>
-                </thead>
-                <tbody id="managerDetailGroups">
-                  <tr><td colspan="6" class="empty">Select a manager</td></tr>
-                </tbody>
+                <thead><tr><th>Name</th><th>Phone</th><th>Role</th><th>Groups</th><th>Created</th><th>Actions</th></tr></thead>
+                <tbody id="managersTable"><tr><td colspan="6" class="empty">Loading...</td></tr></tbody>
               </table>
+            </div>
+          </div>
+        </div>
+        <div id="managersCards" class="entity-card-grid groups-mobile">
+          <p class="empty">Loading managers…</p>
+        </div>
+      </section>
+
+      <!-- Message Monitor Tab (admin): separate service, independent of BillMaster groups -->
+      <section id="tab-msgmonitor" class="tab js-admin-only">
+        <div class="stats-grid">
+          <div class="stat-card">
+            <div class="stat-icon bg-blue"><i class="fa-solid fa-comments" aria-hidden="true"></i></div>
+            <div class="stat-info"><h3 id="monitorStatGroups">0</h3><p>WhatsApp Groups</p></div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon bg-green"><i class="fa-solid fa-inbox" aria-hidden="true"></i></div>
+            <div class="stat-info"><h3 id="monitorStatMessages">0</h3><p>Messages Captured</p></div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon bg-orange"><i class="fa-solid fa-pen" aria-hidden="true"></i></div>
+            <div class="stat-info"><h3 id="monitorStatEdits">0</h3><p>Edited Messages</p></div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-icon bg-purple"><i class="fa-solid fa-trash-can" aria-hidden="true"></i></div>
+            <div class="stat-info"><h3 id="monitorStatDeletes">0</h3><p>Deleted Messages</p></div>
+          </div>
+        </div>
+
+        <div class="analytics-grid">
+          <div class="card">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-comments" aria-hidden="true"></i> WhatsApp groups</h3>
+              <button type="button" class="btn btn-secondary btn-sm" id="monitorRefresh" hidden><i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i> Refresh</button>
+            </div>
+            <p class="monitor-note monitor-group-note" id="monitorGroupNote" role="alert" hidden></p>
+            <div class="empty-state monitor-empty" id="monitorGroupList">
+              <i class="fa-solid fa-link-slash" aria-hidden="true"></i>
+              <p>No groups yet. They will appear here once the monitoring number is linked.</p>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-list-ul" aria-hidden="true"></i> Recent message activity</h3>
+            </div>
+            <div class="empty-state monitor-empty" id="monitorActivityList">
+              <i class="fa-solid fa-inbox" aria-hidden="true"></i>
+              <p>Message capture is not switched on yet. Once it is, new, edited and deleted messages will show up here.</p>
             </div>
           </div>
         </div>
@@ -631,6 +726,12 @@
               <h3><i class="fa-solid fa-shield-halved"></i> Roles &amp; permissions</h3>
             </div>
             <div class="card-body">
+              <p class="agents-settings-help">Tick a box to allow that role. Changes save instantly and apply only to each user's assigned groups.</p>
+              <form class="roles-add" onsubmit="event.preventDefault(); createCustomRole()">
+                <input type="text" id="newRoleName" class="input input-sm" maxlength="40" placeholder="New role name, e.g. Super Manager" aria-label="New role name">
+                <button type="submit" class="btn btn-primary btn-sm"><i class="fa-solid fa-plus"></i> Add role</button>
+              </form>
+              <div id="customRolesList" class="roles-list"></div>
               <div class="table-responsive">
                 <table class="data-table permissions-matrix" id="permissionsMatrix">
                   <thead>
@@ -641,11 +742,12 @@
                   </tbody>
                 </table>
               </div>
-              <label class="checkbox-label settings-toggle">
-                <input type="checkbox" id="managersCanEditGroupsToggle" onchange="saveManagersCanEditGroups()">
-                Managers can edit assigned groups (times and agents)
-              </label>
-              <p class="agents-settings-help">Create/delete groups and manager assignment stay admin-only.</p>
+              <div class="permissions-actions">
+                <button type="button" class="btn btn-secondary btn-sm" onclick="resetRolePermissions()">
+                  <i class="fa-solid fa-rotate-left"></i> Reset to defaults
+                </button>
+              </div>
+              <p class="agents-settings-help">Creating/deleting groups, managing staff and changing default rates stay admin-only. A new role starts with the current Manager permissions; assign it on the Managers page. Its users sign in on the Manager login tab.</p>
             </div>
           </div>
         </div>
@@ -653,17 +755,16 @@
         <div class="settings-panel" id="settings-panel-rates">
           <div class="card js-admin-only">
             <div class="card-header">
-              <h3><i class="fa-solid fa-sliders"></i> Organization Ticket Rates</h3>
-              <button type="button" class="btn btn-primary btn-sm" onclick="saveRatesSettings()">
-                <i class="fa-solid fa-floppy-disk"></i> Save Rates
-              </button>
+              <h3><i class="fa-solid fa-sliders"></i> Default rates &amp; prizes</h3>
             </div>
             <div class="card-body">
-              <p class="agents-settings-help">Default rates used by <code>Calculate_KL_Report</code> across all groups in your organization.</p>
-              <div id="ratesSettingsGrid" class="form-row" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(140px,1fr));gap:12px">
-                <p class="empty">Loading…</p>
-              </div>
+              <p class="agents-settings-help">These values apply to every group unless a group has its own. Bills already generated keep their old values.</p>
+              <div id="ratesSettingsGrid"><p class="empty">Loading…</p></div>
             </div>
+          </div>
+          <div class="card js-admin-only">
+            <div class="card-header"><h3><i class="fa-solid fa-layer-group"></i> Groups with custom rates</h3></div>
+            <div class="card-body" id="ratesCustomGroups"></div>
           </div>
         </div>
 
@@ -676,6 +777,22 @@
               </a>
             </div>
             <div class="card-body" id="planUsageBody">
+              <p class="empty">Loading…</p>
+            </div>
+          </div>
+          <div class="card js-admin-only" id="parseflowCard">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-coins"></i> ParseFlow credits</h3>
+            </div>
+            <div class="card-body" id="parseflowBody">
+              <p class="empty">Loading…</p>
+            </div>
+          </div>
+          <div class="card js-admin-only">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-layer-group"></i> ParseFlow plans</h3>
+            </div>
+            <div class="card-body" id="parseflowPlans">
               <p class="empty">Loading…</p>
             </div>
           </div>
@@ -719,6 +836,62 @@
   </div>
 
   <!-- Add Group Modal -->
+  <div class="modal" id="monitorModal" role="dialog" aria-modal="true" aria-labelledby="monitorModalTitle">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h3 id="monitorModalTitle">WhatsApp connection <span class="chip" id="monitorConnStatus">Checking…</span></h3>
+        <button type="button" class="close-btn" id="monitorClose" aria-label="Close">&times;</button>
+      </div>
+      <div class="modal-body monitor-conn">
+        <div class="monitor-methods" id="monitorMethods" role="group" aria-label="Linking method" hidden>
+          <button type="button" data-monitor-method="qr" aria-pressed="true"><i class="fa-solid fa-qrcode" aria-hidden="true"></i> QR code</button>
+          <button type="button" data-monitor-method="phone" aria-pressed="false"><i class="fa-solid fa-mobile-screen" aria-hidden="true"></i> Phone number</button>
+        </div>
+        <p class="monitor-conn-text" id="monitorConnText" role="status">Checking the connection…</p>
+        <p class="monitor-note" id="monitorNote" role="alert" hidden></p>
+        <div class="monitor-qr" id="monitorQrBox" hidden>
+          <img id="monitorQr" width="240" height="240" alt="QR code to link WhatsApp">
+          <ol class="monitor-steps">
+            <li>Open WhatsApp on the monitoring phone.</li>
+            <li>On Android tap the three-dot menu. On iPhone open Settings.</li>
+            <li>Tap <strong>Linked devices</strong>, then <strong>Link a device</strong>.</li>
+            <li>Point the phone at this QR code.</li>
+          </ol>
+        </div>
+        <form id="monitorPhoneForm" class="monitor-phone" novalidate hidden>
+          <div class="monitor-phone-row">
+            <div class="form-group">
+              <label for="monitorCountry">Code</label>
+              <input type="tel" id="monitorCountry" inputmode="tel" autocomplete="off" maxlength="5" value="+91" aria-label="Country code">
+            </div>
+            <div class="form-group">
+              <label for="monitorPhone">WhatsApp number</label>
+              <input type="tel" id="monitorPhone" inputmode="tel" autocomplete="off" maxlength="24" placeholder="9876543210" aria-describedby="monitorPhoneHint">
+            </div>
+          </div>
+          <small class="monitor-help" id="monitorPhoneHint">Use this when WhatsApp is on the same phone as this app.</small>
+          <button type="submit" class="btn btn-primary" id="monitorPhoneSubmit">Get pairing code</button>
+        </form>
+        <div class="monitor-code-box" id="monitorCodeBox" hidden>
+          <div class="monitor-code" id="monitorCode" aria-live="polite"></div>
+          <button type="button" class="btn btn-secondary" id="monitorCopy"><i class="fa-regular fa-copy" aria-hidden="true"></i> <span id="monitorCopyLabel" aria-live="polite">Copy code</span></button>
+          <ol class="monitor-steps">
+            <li>Open WhatsApp and tap the notification asking for a code.</li>
+            <li>No notification? Go to <strong>Linked devices</strong>, then <strong>Link a device</strong>, then <strong>Link with phone number instead</strong>.</li>
+            <li>Enter this code, then come back here.</li>
+          </ol>
+        </div>
+        <p class="monitor-help">This number and its groups are kept separate from BillMaster groups and sessions.</p>
+      </div>
+      <div class="modal-footer monitor-actions">
+        <button type="button" class="btn btn-primary" data-monitor-action="connect" hidden><i class="fa-brands fa-whatsapp" aria-hidden="true"></i> <span id="monitorConnectLabel">Show QR code</span></button>
+        <button type="button" class="btn btn-secondary" data-monitor-action="cancel" hidden>Cancel</button>
+        <button type="button" class="btn btn-danger" data-monitor-action="logout" hidden><i class="fa-solid fa-link-slash" aria-hidden="true"></i> <span id="monitorLogoutLabel">Disconnect</span></button>
+        <button type="button" class="btn btn-secondary" data-monitor-action="retry" hidden><i class="fa-solid fa-arrows-rotate" aria-hidden="true"></i> Try again</button>
+      </div>
+    </div>
+  </div>
+
   <div class="modal" id="addGroupModal" onclick="if(event.target===this)closeAddGroupModal()">
     <div class="modal-content" onclick="event.stopPropagation()">
       <div class="modal-header">
@@ -741,11 +914,11 @@
         </div>
         <div class="form-group">
           <label>Assign agents (optional)</label>
-          <div id="addGroupAgentCheckboxes" class="checkbox-group wrap"></div>
+          <div id="addGroupAgentCheckboxes"></div>
         </div>
         <div class="form-group">
           <label>Assign managers (optional)</label>
-          <div id="addGroupManagerCheckboxes" class="checkbox-group wrap"></div>
+          <div id="addGroupManagerCheckboxes"></div>
         </div>
       </div>
       <div class="modal-footer">
@@ -807,11 +980,11 @@
         </div>
         <div class="form-group">
           <label>Assign agents (optional)</label>
-          <div id="editGroupAgentCheckboxes" class="checkbox-group wrap"></div>
+          <div id="editGroupAgentCheckboxes"></div>
         </div>
         <div class="form-group">
           <label>Assign managers (optional)</label>
-          <div id="editGroupManagerCheckboxes" class="checkbox-group wrap"></div>
+          <div id="editGroupManagerCheckboxes"></div>
         </div>
       </div>
       <div class="modal-footer">
@@ -840,6 +1013,11 @@
         <div class="form-group">
           <label for="newManagerPassword">Password</label>
           <input type="password" id="newManagerPassword" placeholder="Min 4 characters">
+        </div>
+        <div class="form-group">
+          <label for="newManagerRole">Role</label>
+          <select id="newManagerRole"><option value="">Manager</option></select>
+          <small class="muted">Create more roles in Settings → Roles &amp; permissions.</small>
         </div>
       </div>
       <div class="modal-footer">
@@ -872,6 +1050,11 @@
   <script src="/slot-progress.js"></script>
   <script src="/final-bill.js"></script>
   <script src="/validation-modal.js"></script>
+  <script src="/assign-ui.js"></script>
+  <script src="/rates-ui.js"></script>
+  <script src="/people-ui.js"></script>
+  <script src="/monitor-ui.js"></script>
+  <script src="/parseflow-ui.js"></script>
   <script src="/app.js"></script>
   <script src="/pwa-register.js"></script>
 </body>

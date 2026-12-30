@@ -24,6 +24,10 @@
     const previewNote = d.isPreview
       ? `<div class="kl-bill-preview-banner"><i class="fa-solid fa-circle-info"></i> Preview (${d.approvedSi}/${d.totalSi} SIs approved so far)</div>`
       : "";
+    const skipped = Number(d.skippedRows) || 0;
+    const rateNotes =
+      (skipped > 0 ? `<div class="kl-bill-preview-banner"><i class="fa-solid fa-triangle-exclamation"></i> ${skipped} row${skipped === 1 ? "" : "s"} not counted: price is outside the allowed ranges</div>` : "") +
+      (d.ratesOutdated ? `<div class="kl-bill-preview-banner kl-no-print"><i class="fa-solid fa-lock"></i> This bill uses the older rates it was generated with. Re-approve any SI to apply the current rates.</div>` : "");
 
     const bodyRows = rows
       .map((r) => {
@@ -44,7 +48,7 @@
 
     return `
       <div class="kl-bill-card" id="klBillPrintableArea">
-        ${previewNote}
+        ${previewNote}${rateNotes}
         <div class="kl-bill-header">
           <div class="kl-bill-title-row">
             <span class="kl-bill-title"><i class="fa-solid fa-receipt"></i> KL Report</span>

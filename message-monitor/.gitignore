@@ -1,0 +1,11 @@
+node_modules/
+.env
+.env.*
+!.env.example
+auth/
+session/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.key

@@ -55,14 +55,22 @@ describe("add group is a popup dialog on every screen size", () => {
 });
 
 describe("in-app billing portal wiring & role separation", () => {
-  it("loads final-bill.js and validation-modal.js across Admin, Manager, and Agent portals and precaches in sw.js v18", () => {
+  it("admin portal loads parseflow-ui.js, shows a credits card and a ParseFlow plans section", () => {
+    const html = read("index.html");
+    assert.match(html, /<script src="\/parseflow-ui\.js"><\/script>\s*<script src="\/app\.js">/);
+    assert.match(html, /id="statCredits"/);
+    assert.match(html, /id="parseflowBody"/);
+    assert.match(read("sw.js"), /"\/parseflow-ui\.js"/);
+  });
+
+  it("loads final-bill.js and validation-modal.js across Admin, Manager, and Agent portals and precaches in sw.js v23", () => {
     for (const file of ["index.html", "manager.html", "agent.html"]) {
       const html = read(file);
       assert.match(html, /<script src="\/final-bill\.js"><\/script>/);
       assert.match(html, /<script src="\/validation-modal\.js"><\/script>/);
     }
     const sw = read("sw.js");
-    assert.match(sw, /billmaster-v18/);
+    assert.match(sw, /billmaster-v30/);
     assert.match(sw, /"\/final-bill\.js"/);
     assert.match(sw, /"\/validation-modal\.js"/);
   });

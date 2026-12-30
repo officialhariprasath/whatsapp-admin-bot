@@ -1,5 +1,9 @@
 let managersCanEditGroups = false;
+let managerPerms = {};
+let managerGroupsData = [];
+let managerTodaySessions = [];
 let groupSlotDetailCode = null;
+let groupPageView = "slots";
 let billUploadTargetSessionId = null;
 let agentsForEdit = [];
 let chartByGroup = null;
@@ -82,6 +86,7 @@ function hideAppSplash() {
 function switchTab(tabName, el) {
   const slotsPage = document.getElementById("page-group-slots");
   if (slotsPage && !slotsPage.hidden) {
+    if (!confirmLeaveGroupRates()) return;
     closeGroupSlotsPage({ skipChrome: true });
   }
   document.querySelectorAll("#mainTabsBundle .tab").forEach((t) => t.classList.remove("active"));
@@ -126,15 +131,44 @@ async function ensureManager() {
     window.location.href = me.role === "agent" ? "/agent.html" : "/";
     return false;
   }
-  managersCanEditGroups = Boolean(me.managers_can_edit_groups);
-  document.getElementById("managerWho").textContent = me.username || me.phone || "Manager";
+  applyManagerPermissions(me);
+  return true;
+}
+
+async function refreshManagerPermissions() {
+  const res = await api("/api/me");
+  if (!res || !res.ok) return;
+  applyManagerPermissions(await res.json());
+}
+
+function applyManagerPermissions(me) {
+  managerPerms = me.permissions || {};
+  const who = me.username || me.phone || "Manager";
+  document.getElementById("managerWho").textContent = me.customRoleName ? `${who} · ${me.customRoleName}` : who;
+  managersCanEditGroups = Boolean(managerPerms.edit_groups ?? me.managers_can_edit_groups);
+  if (typeof setBillingPermissions === "function") setBillingPermissions("manager", managerPerms);
+  if (managersCanEditGroups && !agentsForEdit.length) {
+    api("/api/agents").then(async (r) => { if (r?.ok) { agentsForEdit = await r.json(); renderManagerGroups(); } }).catch(() => {});
+  }
   const help = document.getElementById("managerPermsHelp");
   if (help) {
-    help.textContent = managersCanEditGroups
-      ? "You can download Excel, upload bills, and edit times/agents on your assigned groups."
-      : "You can download Excel and upload bills for assigned groups. Group editing is off unless an admin enables it in Settings.";
+    const labels = {
+      excel_download: "download Bot Excel & group reports",
+      model_upload: "upload Model Excel",
+      validate: "validate SIs",
+      slot_results: "enter draw results",
+      final_bill: "view Final Bills",
+      validated_excel: "download Validated .xlsm",
+      bill_upload: "upload manual bills",
+      bill_view: "view manual bills",
+      edit_groups: "edit times/agents",
+      edit_group_rates: "edit rates & prizes",
+    };
+    const allowed = Object.keys(labels).filter((k) => managerPerms[k]).map((k) => labels[k]);
+    help.textContent = allowed.length
+      ? `On your assigned groups you can: ${allowed.join(", ")}. An admin can change this in Settings → Roles & permissions.`
+      : "An admin has not enabled any billing actions for your role yet.";
   }
-  return true;
 }
 
 function destroyChart(ref) {
@@ -229,9 +263,11 @@ async function loadSlotResultsStrip(targetId, dateStr) {
   if (!el || typeof renderSlotResultsBarHtml !== "function") return;
   const d = dateStr || getTodayIndiaIso();
   const res = await api(`/api/slot-results?date=${encodeURIComponent(d)}`);
-  if (!res || !res.ok) return;
+  if (!res || !res.ok) return setResultsStrip(el, d, "");
   const data = await res.json();
-  el.innerHTML = renderSlotResultsBarHtml(d, ["1PM", "3PM", "6PM", "8PM"], data.results || [], { canEdit: true });
+  setResultsStrip(el, d, renderSlotResultsBarHtml(d, ["1PM", "3PM", "6PM", "8PM"], data.results || [], {
+    canEdit: Boolean(managerPerms.slot_results),
+  }));
 }
 
 async function loadDashboard() {
@@ -255,53 +291,234 @@ async function loadDashboard() {
 }
 
 async function loadGroups() {
-  const res = await api("/api/groups");
-  if (!res) return;
-  const groups = await res.json();
+  const [groupsRes, sessionsRes] = await Promise.all([api("/api/groups"), api("/api/dashboard/sessions")]);
+  if (!groupsRes) return;
+  managerGroupsData = groupsRes.ok ? await groupsRes.json() : [];
+  managerTodaySessions = sessionsRes?.ok ? await sessionsRes.json() : [];
+  renderManagerGroups();
+}
+
+function agentNamesFor(ids) {
+  const names = (ids || [])
+    .map((id) => {
+      const a = agentsForEdit.find((x) => x.id === Number(id));
+      return a ? a.username || a.phone : null;
+    })
+    .filter(Boolean);
+  return names.length ? escapeHtml(names.join(", ")) : `<span class="muted">None</span>`;
+}
+
+function todaySessionFor(code) {
+  return managerTodaySessions.find((r) => r.group_code === code) || null;
+}
+
+/** Bot Excel, in-app billing and manual-bill actions for one session, filtered by the manager's permissions. */
+function managerSessionActionsHtml(s, dateStr) {
+  const sid = s.id ?? s.session_id;
+  if (!sid) return "";
+  const parts = [];
+  if (managerPerms.excel_download && s.status === "excel_ready" && (s.has_excel || s.excel_path)) {
+    parts.push(
+      `<button type="button" class="btn btn-success btn-sm" onclick="event.stopPropagation();downloadExcel(${Number(sid)})" title="Download Bot Excel"><i class="fa-solid fa-download"></i> Bot Excel</button>`
+    );
+  } else if (s.status === "excel_ready") {
+    parts.push(`<span class="badge badge-excel_ready">Excel ready</span>`);
+  }
+  if (typeof renderSessionBillingActionsHtml === "function") {
+    parts.push(renderSessionBillingActionsHtml(s, { role: "manager", dateStr, perms: managerPerms }));
+  }
+  const isActive = ["started", "receiving", "idle"].includes(s.status);
+  if (!isActive && managerPerms.bill_upload) {
+    parts.push(
+      `<button type="button" class="btn btn-secondary btn-sm" onclick="event.stopPropagation();triggerBillUpload(${Number(sid)})"><i class="fa-solid fa-upload"></i> ${s.has_bill ? "Replace" : "Upload"} bill</button>`
+    );
+  }
+  if (s.has_bill && managerPerms.bill_view) {
+    parts.push(
+      `<button type="button" class="btn btn-secondary btn-sm" onclick="event.stopPropagation();openBillPreview(${Number(sid)})"><i class="fa-regular fa-image"></i> View bill</button>`
+    );
+  }
+  return parts.filter(Boolean).join("");
+}
+
+function managerSessionAccordionHtml(g, variant) {
+  const sess = todaySessionFor(g.code) || { status: "idle", other_sessions: [] };
+  const today = getTodayIndiaIso();
+  const others = Array.isArray(sess.other_sessions) ? sess.other_sessions : [];
+  const status = sess.status || "idle";
+  const statusLabel = String(status).replace(/_/g, " ");
+  const primaryLine = sess.slot
+    ? `${escapeHtml(sess.slot)} · ${escapeHtml(statusLabel)} · ${sess.message_count || 0} msgs`
+    : "No session today";
+  const panelId = `mgr-sess-${variant}-${String(g.code).replace(/[^A-Za-z0-9_-]/g, "_")}`;
+  const row = (s) => {
+    const st = String(s.status || "idle").replace(/_/g, " ");
+    return `<li class="session-accordion-item">
+      <div class="session-accordion-item-main">
+        <span class="badge badge-${escapeHtml(s.status || "idle")}">${escapeHtml(st)}</span>
+        <strong>${escapeHtml(s.slot || "—")}</strong>
+        <span class="muted">${s.message_count || 0} msgs · ${escapeHtml(s.owner_phone || "—")}</span>
+      </div>
+      <div class="actions">${managerSessionActionsHtml(s, today)}</div>
+    </li>`;
+  };
+  const items = sess.session_id ? [sess, ...others] : others;
+  return `<div class="session-accordion">
+    <button type="button" class="session-accordion-trigger" aria-expanded="false" aria-controls="${panelId}" data-mgr-accordion>
+      <span class="session-accordion-summary">
+        <span class="badge badge-${escapeHtml(status)}">${escapeHtml(statusLabel)}</span>
+        <span>${primaryLine}</span>
+      </span>
+      <span class="session-accordion-meta">
+        ${others.length ? `<span class="chip">+${others.length} more</span>` : ""}
+        <i class="fa-solid fa-chevron-down" aria-hidden="true"></i>
+      </span>
+    </button>
+    <div class="session-accordion-panel" id="${panelId}" hidden>
+      ${
+        items.length
+          ? `<ul class="session-accordion-list">${items.map(row).join("")}</ul>`
+          : `<p class="muted session-accordion-empty">No sessions today.</p>`
+      }
+    </div>
+  </div>`;
+}
+
+function managerGroupButtons(g) {
+  const code = escapeHtml(g.code);
+  return managerPerms.excel_download
+    ? `<button type="button" class="btn btn-success btn-sm" data-mgr-report="${code}" title="Download group report" aria-label="Download ${code} group report"><i class="fa-solid fa-chart-bar"></i> Report</button>`
+    : "";
+}
+
+function managerViewAllowed(view) {
+  return view === "slots" || (view === "rates" && Boolean(managerPerms.edit_group_rates)) || (view === "members" && managersCanEditGroups);
+}
+
+async function loadAgentsForEdit() {
+  const r = await api("/api/agents").catch(() => null);
+  if (r?.ok) agentsForEdit = await r.json();
+}
+
+function showGroupMembers(host, code) {
+  mountGroupMembers(host, code, { kinds: ["agents"], onSaved: () => loadAgentsForEdit().then(loadGroups) });
+}
+
+function setManagerGroupView(view) {
+  groupPageView = managerViewAllowed(view) ? view : "slots";
+  showGroupView(groupPageView, groupSlotDetailCode);
+}
+
+function switchGroupView(view) {
+  if (!groupSlotDetailCode || view === groupPageView || !confirmLeaveGroupRates()) return;
+  setManagerGroupView(view);
+}
+
+function renderManagerGroupPageActions() {
+  const canRates = Boolean(managerPerms.edit_group_rates);
+  document.getElementById("groupPageActions").innerHTML = managersCanEditGroups
+    ? `<button type="button" class="btn btn-secondary btn-sm" id="groupPageEdit" onclick="editCurrentGroup()" aria-label="Edit group" title="Edit group"><i class="fa-solid fa-pen"></i> Edit group</button>`
+    : "";
+  document.getElementById("groupPageTabs").hidden = !canRates && !managersCanEditGroups;
+  document.querySelector('[data-group-view="rates"]').hidden = !canRates;
+  document.querySelector('[data-group-view="members"]').hidden = !managersCanEditGroups;
+  if (!managerViewAllowed(groupPageView)) setManagerGroupView("slots");
+}
+
+async function editCurrentGroup() {
+  const code = groupSlotDetailCode;
+  if (!code || !settleGroupMembers()) return;
+  await loadGroups();
+  const g = managerGroupsData.find((x) => x.code === code);
+  if (!g || groupSlotDetailCode !== code) return showToast("Could not load this group.", "error");
+  await openEditGroup(g.code, (g.times || []).join(","), (g.agent_ids || []).join(","));
+}
+
+function renderManagerGroups() {
   const wrap = document.getElementById("managerGroupsCards");
-  if (!groups.length) {
-    wrap.innerHTML = `<div class="empty-state"><p>No groups assigned yet. Ask an admin.</p></div>`;
+  const tbody = document.getElementById("managerGroupsTable");
+  if (!wrap) return;
+  const q = (document.getElementById("managerGroupSearch")?.value || "").trim().toLowerCase();
+  const list = managerGroupsData.filter((g) => String(g.code || "").toLowerCase().includes(q));
+  const countEl = document.getElementById("managerGroupsCount");
+  if (countEl) countEl.textContent = String(managerGroupsData.length);
+  if (!list.length) {
+    const msg = managerGroupsData.length ? "No groups match your search." : "No groups assigned yet. Ask an admin.";
+    wrap.innerHTML = `<div class="empty-state"><p>${msg}</p></div>`;
+    if (tbody) tbody.innerHTML = `<tr><td colspan="5" class="empty">${msg}</td></tr>`;
     return;
   }
-  wrap.innerHTML = groups
+  if (tbody) {
+    tbody.innerHTML = list
+      .map((g) => {
+        const code = escapeHtml(g.code);
+        return `<tr>
+          <td><button type="button" class="btn btn-link dashboard-group-open" data-mgr-open="${code}"><strong>${code}</strong></button></td>
+          <td>${escapeHtml((g.times || []).join(", ") || "—")}</td>
+          <td>${agentNamesFor(g.agent_ids)}</td>
+          <td class="groups-today-cell">${managerSessionAccordionHtml(g, "t")}</td>
+          <td class="actions">${managerGroupButtons(g) || "—"}</td>
+        </tr>`;
+      })
+      .join("");
+  }
+  wrap.innerHTML = list
     .map((g) => {
       const code = escapeHtml(g.code);
-      const times = escapeHtml((g.times || []).join(", ") || "—");
-      const timesCsv = escapeHtml((g.times || []).join(","));
-      const agentsCsv = escapeHtml((g.agent_ids || []).join(","));
-      const editBtn = managersCanEditGroups
-        ? `<button type="button" class="btn btn-secondary btn-sm" data-mgr-edit="${code}" data-times="${timesCsv}" data-agents="${agentsCsv}"><i class="fa-solid fa-pen"></i> Edit</button>`
-        : "";
-      return `<article class="entity-card entity-card--group" role="button" tabindex="0" data-mgr-open="${code}">
+      return `<article class="entity-card entity-card--group" data-mgr-open="${code}" role="button" tabindex="0">
         <div class="entity-card-top"><h3>${code}</h3></div>
-        <p class="entity-card-times"><i class="fa-solid fa-clock"></i> ${times}</p>
-        <div class="entity-card-actions">
-          <button type="button" class="btn btn-primary btn-sm" data-mgr-open="${code}"><i class="fa-solid fa-clock"></i> Slots</button>
-          ${editBtn}
-        </div>
+        <p class="entity-card-times"><i class="fa-solid fa-clock"></i> ${escapeHtml((g.times || []).join(", ") || "—")}</p>
+        <p class="entity-card-agents muted">Agents: ${agentNamesFor(g.agent_ids)}</p>
+        ${managerSessionAccordionHtml(g, "c")}
+        ${managerPerms.excel_download ? `<div class="entity-card-actions">${managerGroupButtons(g)}</div>` : ""}
       </article>`;
     })
     .join("");
-  if (!wrap._mgrDelegated) {
-    wrap._mgrDelegated = true;
-    wrap.addEventListener("click", (e) => {
-      const editBtnEl = e.target.closest("[data-mgr-edit]");
-      if (editBtnEl) {
-        e.stopPropagation();
-        openEditGroup(
-          editBtnEl.getAttribute("data-mgr-edit") || "",
-          editBtnEl.getAttribute("data-times") || "",
-          editBtnEl.getAttribute("data-agents") || ""
-        );
-        return;
-      }
-      const openEl = e.target.closest("[data-mgr-open]");
-      if (openEl) {
-        e.stopPropagation();
-        openGroupSlots(openEl.getAttribute("data-mgr-open") || "");
-      }
-    });
-  }
+  bindManagerGroupsDelegation(wrap);
+  if (tbody) bindManagerGroupsDelegation(tbody);
+}
+
+function bindManagerGroupsDelegation(root) {
+  if (root._mgrDelegated) return;
+  root._mgrDelegated = true;
+  root.addEventListener("click", (e) => {
+    if (e.target.closest("[data-bill-action]")) return;
+    const acc = e.target.closest("[data-mgr-accordion]");
+    if (acc) {
+      e.stopPropagation();
+      const panel = document.getElementById(acc.getAttribute("aria-controls") || "");
+      const open = acc.getAttribute("aria-expanded") !== "true";
+      acc.setAttribute("aria-expanded", String(open));
+      acc.classList.toggle("is-open", open);
+      if (panel) panel.hidden = !open;
+      return;
+    }
+    if (e.target.closest(".session-accordion-panel")) return;
+    const reportEl = e.target.closest("[data-mgr-report]");
+    if (reportEl) {
+      e.stopPropagation();
+      downloadGroupReport(reportEl.getAttribute("data-mgr-report") || "");
+      return;
+    }
+    const openEl = e.target.closest("[data-mgr-open]");
+    if (openEl) {
+      e.stopPropagation();
+      openGroupSlots(openEl.getAttribute("data-mgr-open") || "");
+    }
+  });
+  root.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    const card = e.target.matches?.("article[data-mgr-open]") ? e.target : null;
+    if (!card) return;
+    e.preventDefault();
+    openGroupSlots(card.getAttribute("data-mgr-open") || "");
+  });
+}
+
+function downloadGroupReport(code) {
+  if (!code) return;
+  const token = localStorage.getItem("authToken") || "";
+  window.open(`/api/report/group/${encodeURIComponent(code)}?token=${encodeURIComponent(token)}`, "_blank");
 }
 
 async function loadSessions() {
@@ -317,23 +534,14 @@ async function loadSessions() {
   }
   tbody.innerHTML = rows
     .map((s) => {
-      const excel =
-        s.status === "excel_ready" && s.excel_path
-          ? `<button class="btn btn-success btn-sm" onclick="downloadExcel(${s.id})" title="Download Bot Excel"><i class="fa-solid fa-download"></i> Bot Excel</button>`
-          : s.status === "excel_ready"
-            ? `<span class="badge badge-excel_ready">Ready</span>`
-            : "";
-      const billingBtns =
-        typeof renderSessionBillingActionsHtml === "function"
-          ? renderSessionBillingActionsHtml(s, { role: "manager", dateStr: date })
-          : "";
+      const actions = managerSessionActionsHtml(s, date);
       return `<tr>
         <td>${s.id}</td>
         <td>${escapeHtml(s.group_code)}</td>
         <td>${escapeHtml(s.slot)}</td>
         <td>${escapeHtml(s.status)}</td>
         <td>${escapeHtml(s.message_count || 0)}</td>
-        <td><div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">${excel}${billingBtns || (!excel ? "—" : "")}</div></td>
+        <td><div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">${actions || "—"}</div></td>
       </tr>`;
     })
     .join("");
@@ -359,6 +567,7 @@ function formatSessionDateTime(v) {
 }
 
 function openGroupSlots(code) {
+  setGroupSummary("");
   groupSlotDetailCode = String(code).toUpperCase();
   document.getElementById("mainTabsBundle").hidden = true;
   const page = document.getElementById("page-group-slots");
@@ -366,11 +575,18 @@ function openGroupSlots(code) {
   const dateInput = document.getElementById("groupSlotPageDate");
   if (dateInput && !dateInput.value) dateInput.value = getTodayIndiaIso();
   setPageChrome("groups");
-  document.getElementById("pageTitle").textContent = `${groupSlotDetailCode} · slots`;
+  document.title = `${groupSlotDetailCode} · BillMaster.AI`;
+  document.getElementById("groupSlotPageTitle").textContent = groupSlotDetailCode;
+  setManagerGroupView("slots");
+  renderManagerGroupPageActions();
   reloadGroupSlotsPage();
 }
 
 function closeGroupSlotsPage(opts = {}) {
+  if (!opts.skipChrome && !confirmLeaveGroupRates()) return;
+  unmountGroupRates();
+  unmountGroupMembers();
+  groupPageView = "slots";
   groupSlotDetailCode = null;
   document.getElementById("page-group-slots").hidden = true;
   document.getElementById("mainTabsBundle").hidden = false;
@@ -379,18 +595,23 @@ function closeGroupSlotsPage(opts = {}) {
 
 async function reloadGroupSlotsPage() {
   if (!groupSlotDetailCode) return;
+  const requested = groupSlotDetailCode;
+  const latest = beginGroupSlotsLoad(requested);
   const date = document.getElementById("groupSlotPageDate")?.value || "";
   const cards = document.getElementById("groupSlotCards");
   cards.innerHTML = `<p class="empty" style="grid-column:1/-1;text-align:center;padding:24px;">Loading…</p>`;
   const res = await api(
     `/api/dashboard/groups/${encodeURIComponent(groupSlotDetailCode)}/slot-detail?date=${encodeURIComponent(date)}`
   );
+  if (requested !== groupSlotDetailCode || !latest()) return;
   if (!res || !res.ok) {
+    groupSlotsLoadFailed();
     cards.innerHTML = `<p class="empty" style="grid-column:1/-1;text-align:center;padding:24px;">Failed to load.</p>`;
     return;
   }
   const data = await res.json();
-  document.getElementById("groupSlotPageTitle").textContent = `${data.code} · time slots · ${data.date}`;
+  if (requested !== groupSlotDetailCode || !latest()) return;
+  document.getElementById("groupSlotPageTitle").textContent = data.code;
   loadSlotResultsStrip("groupSlotsResultsBar", data.date);
   renderGroupSlotCards(data);
 }
@@ -398,7 +619,7 @@ async function reloadGroupSlotsPage() {
 function renderGroupSlotCards(data) {
   const cards = document.getElementById("groupSlotCards");
   const slots = data.slots || [];
-  const dateLabel = escapeHtml(data.date || "");
+  setGroupSummary(groupSlotsSummary(slots));
   if (!slots.length) {
     cards.innerHTML = `<p class="empty" style="grid-column:1/-1;text-align:center;padding:24px;">No time slots configured.</p>`;
     return;
@@ -407,59 +628,65 @@ function renderGroupSlotCards(data) {
     .map(({ slot, session }) => {
       const slotEsc = escapeHtml(slot);
       if (!session) {
-        return `<article class="slot-card">
-          <h4><span>${slotEsc}</span><span class="badge badge-idle">Idle</span></h4>
-          <p class="slot-card-meta">No session on ${dateLabel}.</p>
-        </article>`;
+        return idleSlotCardHtml(slot);
       }
       const statusLabel = escapeHtml(String(session.status).replace(/_/g, " "));
       const excelBtn =
-        session.status === "excel_ready" && session.has_excel
+        session.status === "excel_ready" && session.has_excel && managerPerms.excel_download
           ? `<button type="button" class="btn btn-success btn-sm" onclick="downloadExcel(${session.id})"><i class="fa-solid fa-download"></i> Bot Excel</button>`
-          : session.status === "excel_ready"
-            ? `<span class="badge badge-excel_ready">Excel ready</span>`
-            : "";
+          : "";
       const inAppBilling =
         typeof renderSessionBillingActionsHtml === "function"
-          ? renderSessionBillingActionsHtml({ ...session, slot }, { role: "manager", dateStr: data.date })
+          ? renderSessionBillingActionsHtml({ ...session, slot }, { role: "manager", dateStr: data.date, perms: managerPerms })
           : "";
+      const isActive = ["started", "receiving", "idle"].includes(session.status);
+      const canUpload = managerPerms.bill_upload && !isActive;
       let billBlock = "";
-      if (session.has_bill) {
+      if (session.has_bill && (managerPerms.bill_view || managerPerms.bill_upload)) {
         const vUrl = billViewUrl(session.id);
         billBlock = `
         <div class="slot-bill-block">
           <p class="slot-bill-label"><strong>Manual bill image</strong></p>
-          <div class="slot-bill-thumb-wrap">
-            <img src="${vUrl}" alt="" class="slot-bill-thumb" loading="lazy" onclick="openBillPreview(${session.id})" />
-          </div>
+          ${
+            managerPerms.bill_view
+              ? `<div class="slot-bill-thumb-wrap">
+            <img src="${vUrl}" alt="Manual bill for ${slotEsc}" class="slot-bill-thumb" loading="lazy" onclick="openBillPreview(${session.id})" />
+          </div>`
+              : ""
+          }
           <div class="slot-card-actions slot-bill-actions">
-            <button type="button" class="btn btn-secondary btn-sm" onclick="openBillPreview(${session.id})"><i class="fa-solid fa-eye"></i> View</button>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="downloadSessionBill(${session.id})"><i class="fa-solid fa-download"></i> Download</button>
-            <button type="button" class="btn btn-danger btn-sm" onclick="removeSessionBill(${session.id})"><i class="fa-solid fa-trash"></i> Remove</button>
+            ${
+              managerPerms.bill_view
+                ? `<button type="button" class="btn btn-secondary btn-sm" onclick="openBillPreview(${session.id})"><i class="fa-solid fa-eye"></i> View</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="downloadSessionBill(${session.id})"><i class="fa-solid fa-download"></i> Download</button>`
+                : ""
+            }
+            ${
+              canUpload
+                ? `<button type="button" class="btn btn-secondary btn-sm" onclick="triggerBillUpload(${session.id})"><i class="fa-solid fa-rotate"></i> Replace</button>
+            <button type="button" class="btn btn-danger btn-sm" onclick="removeSessionBill(${session.id})"><i class="fa-solid fa-trash"></i> Remove</button>`
+                : ""
+            }
           </div>
         </div>`;
-      } else {
+      } else if (canUpload) {
         billBlock = `
-        <details class="slot-bill-block" style="margin-top:8px">
-          <summary class="muted small" style="cursor:pointer">Manual bill image fallback</summary>
-          <div style="margin-top:8px">
-            <button type="button" class="btn btn-secondary btn-sm" onclick="triggerBillUpload(${session.id})"><i class="fa-solid fa-upload"></i> Upload image</button>
+        <div class="slot-bill-block">
+          <p class="slot-bill-label"><strong>Manual bill image</strong> <span class="muted small">(optional)</span></p>
+          <div class="slot-card-actions slot-bill-actions">
+            <button type="button" class="btn btn-secondary btn-sm" onclick="triggerBillUpload(${session.id})"><i class="fa-solid fa-upload"></i> Upload manual bill</button>
           </div>
-        </details>`;
+        </div>`;
       }
       return `<article class="slot-card">
         <h4><span>${slotEsc}</span><span class="badge badge-${session.status}">${statusLabel}</span></h4>
-        <div class="slot-card-meta">
-          <span><strong>Messages:</strong> ${session.message_count ?? 0}</span>
-          <span><strong>Owner:</strong> ${escapeHtml(session.owner_phone || "—")}</span>
-          ${session.slot_result ? `<span><strong>Result:</strong> <code>${escapeHtml(session.slot_result)}</code></span>` : ""}
-          <span><strong>Started:</strong> ${escapeHtml(formatSessionDateTime(session.created_at))}</span>
-        </div>
-        <div class="slot-card-actions" style="flex-wrap:wrap;gap:6px">${excelBtn}${inAppBilling}</div>
+        ${slotMetaHtml(session, data.date)}
+        ${excelBtn || inAppBilling ? `<div class="slot-card-actions">${excelBtn}${inAppBilling}</div>` : ""}
         ${billBlock}
       </article>`;
     })
     .join("");
+  promotePrimarySlotActions(cards);
 }
 
 function triggerBillUpload(sessionId) {
@@ -476,7 +703,7 @@ async function removeSessionBill(sessionId) {
     return showToast(data.error || "Failed to remove bill", "error");
   }
   showToast("Bill removed");
-  reloadGroupSlotsPage();
+  refreshVisibleView();
 }
 
 function openBillPreview(sessionId) {
@@ -505,6 +732,7 @@ function downloadSessionBill(sessionId) {
 
 async function openEditGroup(code, timesCsv, agentCsv) {
   if (!managersCanEditGroups) return;
+  await loadAgentsForEdit();
   const times = timesCsv ? timesCsv.split(",") : [];
   const selected = agentCsv ? agentCsv.split(",").filter(Boolean).map(Number) : [];
   document.getElementById("editOldCode").value = code;
@@ -514,16 +742,10 @@ async function openEditGroup(code, timesCsv, agentCsv) {
   });
   const wrap = document.getElementById("editGroupAgentCheckboxes");
   if (!agentsForEdit.length) {
+    wrap._picker = null;
     wrap.innerHTML = `<small style="color:var(--text-muted);">Agent list unavailable (admin assigns agents).</small>`;
   } else {
-    wrap.innerHTML = agentsForEdit
-      .map(
-        (a) =>
-          `<label class="checkbox-label"><input type="checkbox" value="${a.id}" ${
-            selected.includes(a.id) ? "checked" : ""
-          }> ${escapeHtml(a.username || a.phone)}</label>`
-      )
-      .join("");
+    mountAssignPicker(wrap, { items: agentsForEdit.map((x) => personItem(x)), selected, noun: "agent", compact: true });
   }
   document.getElementById("editModal").classList.add("show");
 }
@@ -537,20 +759,18 @@ async function saveManagerEditGroup() {
   const times = [...document.querySelectorAll("#editCheckboxes input[type=checkbox]:checked")].map(
     (x) => x.value
   );
-  const agentIds = [...document.querySelectorAll("#editGroupAgentCheckboxes input[type=checkbox]:checked")]
-    .map((c) => Number(c.value))
-    .filter((n) => Number.isFinite(n));
+  const agents = getAssignPicker("editGroupAgentCheckboxes");
   if (!times.length) return showToast("Select at least one time slot", "error");
   const res = await api(`/api/groups/${encodeURIComponent(code)}`, {
     method: "PUT",
-    body: JSON.stringify({ newCode: code, times, agentIds }),
+    body: JSON.stringify({ newCode: code, times, members: agents.changes() ? { agents: agents.diff() } : undefined }),
   });
   if (!res) return;
   const data = await res.json().catch(() => ({}));
   if (!res.ok) return showToast(data.error || "Failed to update", "error");
   showToast("Group updated");
   closeEditModal();
-  await loadGroups();
+  await Promise.all([loadGroups(), reloadGroupSlotsPage(), refreshGroupMembers()]);
 }
 
 async function changeManagerPassword() {
@@ -578,9 +798,11 @@ function isTabActive(name) {
 
 /** Live update: reload only what is on screen right now. */
 async function refreshVisibleView() {
+  await refreshManagerPermissions();
   const slotsPage = document.getElementById("page-group-slots");
   if (groupSlotDetailCode && slotsPage && !slotsPage.hidden) {
-    await reloadGroupSlotsPage();
+    renderManagerGroupPageActions();
+    await Promise.all([reloadGroupSlotsPage(), groupPageView === "members" && refreshGroupMembers()]);
     return;
   }
   const jobs = [];
@@ -634,7 +856,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         return showToast(data.error || "Upload failed", "error");
       }
       showToast("Bill uploaded");
-      reloadGroupSlotsPage();
+      refreshVisibleView();
     });
   }
 

@@ -10,9 +10,8 @@ let lastUserActivityAt = Date.now();
 let userRole = localStorage.getItem("userRole") || "";
 /** When set, group time-slots subpage is open for this group code. */
 let groupSlotDetailCode = null;
+let groupPageView = "slots";
 let billUploadTargetSessionId = null;
-let selectedAgentId = null;
-let selectedManagerId = null;
 let currentTab = "dashboard";
 let dashboardSearch = "";
 let chartByGroup = null;
@@ -28,6 +27,7 @@ const PAGE_META = {
   sessions: { title: "Session History", greeting: "History and master reports" },
   klreport: { title: "Overall KL Report", greeting: "Cross-group & slot-wise P&L summary" },
   settings: { title: "Settings", greeting: "Account and app preferences" },
+  msgmonitor: { title: "Message Monitor", greeting: "Edits and deletions in monitored WhatsApp groups" },
 };
 
 function canDownloadExcel() {
@@ -140,7 +140,7 @@ function renderImpersonationBanner(orgName) {
   btn.type = "button";
   btn.className = "btn btn-sm";
   btn.innerHTML = '<i class="fa-solid fa-arrow-left"></i> Exit to Super Admin';
-  btn.addEventListener("click", exitImpersonation);
+  btn.addEventListener("click", () => { if (settleGroupMembers()) exitImpersonation(); });
   bar.append(label, btn);
   document.body.prepend(bar);
 }
@@ -172,8 +172,15 @@ function applyRoleUI() {
 
 function switchTab(tabName, el) {
   const slotsPage = document.getElementById("page-group-slots");
-  if (slotsPage && !slotsPage.hidden) {
+  const leftGroup = Boolean((slotsPage && !slotsPage.hidden) || currentPerson());
+  if (leftGroup) {
+    if (!confirmLeaveGroupRates()) {
+      // Stop the sidebar link's "#" from triggering a second (popstate) prompt.
+      window.event?.preventDefault?.();
+      return;
+    }
     history.replaceState({}, "", "/");
+    hidePersonPage();
     hideGroupSlotsUI({ skipHistory: true });
   }
   document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
@@ -189,7 +196,9 @@ function switchTab(tabName, el) {
   if (tabName === "agents" && userRole === "admin") loadAgentsPage();
   if (tabName === "managers" && userRole === "admin") loadManagersPage();
   if (tabName === "klreport" && userRole === "admin") loadKlReportPage();
+  if (tabName === "msgmonitor" && userRole === "admin" && typeof loadMonitorPage === "function") loadMonitorPage();
   if (tabName === "settings") loadPermissionsSettings();
+  if (leftGroup && tabName === "settings" && document.getElementById("settings-panel-rates")?.classList.contains("active")) loadRatesSettings();
   if (tabName === "dashboard") loadDashboard();
   setPageChrome(tabName);
   closeSidebar();
@@ -203,7 +212,13 @@ function switchSettingsPanel(panel, btn) {
   if (btn) btn.classList.add("active");
   if (panel === "roles") loadPermissionsSettings();
   if (panel === "rates" && userRole === "admin") loadRatesSettings();
-  if (panel === "plan") loadPlanUsage();
+  if (panel === "plan") {
+    loadPlanUsage();
+    if (userRole === "admin") {
+      bindParseflowUi();
+      loadParseflowSummary().catch(() => {});
+    }
+  }
 }
 
 async function warnIfNearPlanLimit() {
@@ -320,47 +335,32 @@ function normalizeDigits(v) {
 }
 
 function getSelectedAgentIds(containerSelector) {
-  return [...document.querySelectorAll(`${containerSelector} input[type=checkbox]:checked`)]
-    .map((c) => Number(c.value))
-    .filter((n) => Number.isFinite(n));
+  return getAssignPicker(containerSelector.slice(1)).values();
 }
-
-function getSelectedManagerIds(containerSelector) {
-  return [...document.querySelectorAll(`${containerSelector} input[type=checkbox]:checked`)]
-    .map((c) => Number(c.value))
-    .filter((n) => Number.isFinite(n));
-}
+const getSelectedManagerIds = getSelectedAgentIds;
+const managerTag = (m) => (m.custom_role_id ? roleNameOf(m) : "");
 
 function renderAgentCheckboxes(containerId, selected = []) {
   const wrap = document.getElementById(containerId);
-  if (!wrap) return;
-  if (!agentsData.length) {
-    wrap.innerHTML = `<small style="color:var(--text-muted);">No agents created yet.</small>`;
-    return;
-  }
-  wrap.innerHTML = agentsData
-    .map(
-      (a) => `<label class="checkbox-label"><input type="checkbox" value="${a.id}" ${
-        selected.includes(Number(a.id)) || selected.includes(a.id) ? "checked" : ""
-      }> ${escapeHtml(a.username || a.phone)}</label>`
-    )
-    .join("");
+  if (wrap) mountAssignPicker(wrap, { items: agentsData.map((x) => personItem(x)), selected, noun: "agent", compact: true });
 }
 
 function renderManagerCheckboxes(containerId, selected = []) {
   const wrap = document.getElementById(containerId);
-  if (!wrap) return;
-  if (!managersData.length) {
-    wrap.innerHTML = `<small style="color:var(--text-muted);">No managers created yet.</small>`;
-    return;
-  }
-  wrap.innerHTML = managersData
-    .map(
-      (m) => `<label class="checkbox-label"><input type="checkbox" value="${m.id}" ${
-        selected.includes(Number(m.id)) || selected.includes(m.id) ? "checked" : ""
-      }> ${escapeHtml(m.username || m.phone)}</label>`
-    )
-    .join("");
+  if (wrap) mountAssignPicker(wrap, { items: managersData.map((x) => personItem(x, managerTag(x))), selected, noun: "manager", compact: true });
+}
+
+function showGroupMembers(host, code) {
+  mountGroupMembers(host, code, { kinds: ["agents", "managers"], tagFor: managerTag, onSaved: () => Promise.all([loadAgents(), loadManagers()].map((x) => x.catch(() => {}))).then(loadGroupsPage) });
+}
+
+function editMemberGroups(kind, id) {
+  const person = (kind === "agents" ? agentsData : managersData).find((x) => x.id === Number(id));
+  if (!person) return;
+  openMemberGroupsDialog(kind, person, () => {
+    loadGroupsPage();
+    reloadPersonPage();
+  });
 }
 
 function isTabActive(name) {
@@ -371,15 +371,19 @@ function isTabActive(name) {
 async function refreshVisibleView() {
   const slotsPage = document.getElementById("page-group-slots");
   if (groupSlotDetailCode && slotsPage && !slotsPage.hidden) {
-    await reloadGroupSlotsPage();
+    await Promise.all([reloadGroupSlotsPage(), groupPageView === "members" && refreshGroupMembers()]);
     return;
   }
+  if (currentPerson()) return reloadPersonPage();
   const jobs = [];
+  if (userRole === "admin" && isTabActive("agents")) jobs.push(loadPeoplePage("agents"));
+  if (userRole === "admin" && isTabActive("managers")) jobs.push(loadPeoplePage("managers"));
   if (isTabActive("dashboard")) jobs.push(loadDashboard());
   if (isTabActive("groups") && userRole === "admin") jobs.push(loadGroupsPage());
   if (isTabActive("mygroups") && userRole === "agent") jobs.push(loadMyGroups());
   if (isTabActive("sessions")) jobs.push(loadAllSessions());
   if (isTabActive("klreport") && userRole === "admin") jobs.push(loadKlReportPage());
+  if (isTabActive("msgmonitor") && userRole === "admin" && typeof loadMonitorPage === "function") jobs.push(loadMonitorPage());
   await Promise.all(jobs);
 }
 
@@ -417,13 +421,6 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (userRole === "agent") await loadMyGroups();
   await loadAllSessions();
 
-  const pathSlots = window.location.pathname.match(/^\/group\/([^/]+)\/slots\/?$/);
-  if (pathSlots) {
-    showGroupSlotsUI(decodeURIComponent(pathSlots[1]).toUpperCase(), {
-      skipHistory: true,
-      preserveDate: false,
-    });
-  }
 
   const billInput = document.getElementById("billImageUploadInput");
   if (billInput) {
@@ -479,36 +476,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       openGroupSlotDetail(card.getAttribute("data-open-group"));
     });
   }
-  const agentsCards = document.getElementById("agentsCards");
-  if (agentsCards) {
-    agentsCards.addEventListener("click", (e) => {
-      if (e.target.closest(".entity-card-actions")) return;
-      const card = e.target.closest("[data-agent-id]");
-      if (card) selectAgent(card.getAttribute("data-agent-id"));
-    });
-    agentsCards.addEventListener("keydown", (e) => {
-      if (e.key !== "Enter" && e.key !== " ") return;
-      const card = e.target.closest("[data-agent-id]");
-      if (!card || e.target.closest("button")) return;
-      e.preventDefault();
-      selectAgent(card.getAttribute("data-agent-id"));
-    });
-  }
-  const managersCards = document.getElementById("managersCards");
-  if (managersCards) {
-    managersCards.addEventListener("click", (e) => {
-      if (e.target.closest(".entity-card-actions")) return;
-      const card = e.target.closest("[data-manager-id]");
-      if (card) selectManager(card.getAttribute("data-manager-id"));
-    });
-    managersCards.addEventListener("keydown", (e) => {
-      if (e.key !== "Enter" && e.key !== " ") return;
-      const card = e.target.closest("[data-manager-id]");
-      if (!card || e.target.closest("button")) return;
-      e.preventDefault();
-      selectManager(card.getAttribute("data-manager-id"));
-    });
-  }
+  bindPeopleUi();
   const myGroupsTbody = document.getElementById("myGroupsTable");
   if (myGroupsTbody) myGroupsTbody.addEventListener("click", openGroupFromClick);
   ["dashboardTable", "slotProgress", "groupsTable", "groupsCards"].forEach((id) => {
@@ -529,6 +497,13 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   hideAppSplash();
   setPageChrome(currentTab);
+  const route = parseGroupPath(window.location.pathname);
+  if (route && userRole === "admin") {
+    switchTab("groups");
+    showGroupSlotsUI(route.code, { view: route.view });
+  }
+  const person = parsePersonPath(window.location.pathname);
+  if (person && userRole === "admin") showPersonPage(person);
 });
 
 async function syncUserRole() {
@@ -629,12 +604,12 @@ async function loadSlotResultsStripForAdmin(targetId, dateStr) {
   const d = dateStr || getTodayIndiaIso();
   try {
     const res = await fetch(`/api/slot-results?date=${encodeURIComponent(d)}`, { headers: getAuthHeaders() });
-    if (!res.ok) return;
+    if (!res.ok) return setResultsStrip(el, d, "");
     const data = await res.json();
-    el.innerHTML = renderSlotResultsBarHtml(d, ["1PM", "3PM", "6PM", "8PM"], data.results || [], {
+    setResultsStrip(el, d, renderSlotResultsBarHtml(d, ["1PM", "3PM", "6PM", "8PM"], data.results || [], {
       canEdit: userRole === "admin" || userRole === "manager",
-    });
-  } catch {}
+    }));
+  } catch { setResultsStrip(el, d, ""); }
 }
 
 async function loadDashboard() {
@@ -662,10 +637,18 @@ async function loadDashboard() {
       renderSlotProgress(analytics);
       renderCharts(analytics);
     }
-    if (userRole === "admin") renderGroupsCards();
+    if (userRole === "admin") {
+      renderGroupsCards();
+      loadParseflowSummary({ maxAgeMs: 30000 }).catch(() => {});
+    }
   } catch (err) {
     console.error(err);
   }
+}
+
+function openParseflowSettings() {
+  goToTab("settings");
+  switchSettingsPanel("plan", document.querySelector('.settings-subnav-btn[data-settings-panel="plan"]'));
 }
 
 function isLiveStatus(status) {
@@ -967,32 +950,60 @@ async function removeSessionBill(sessionId) {
 }
 
 function onPopState() {
-  const m = window.location.pathname.match(/^\/group\/([^/]+)\/slots\/?$/);
-  if (m) {
-    showGroupSlotsUI(decodeURIComponent(m[1]).toUpperCase(), {
-      skipHistory: true,
-      preserveDate: true,
-    });
+  const same = parseGroupPath(window.location.pathname);
+  if (groupSlotDetailCode && same && same.code === groupSlotDetailCode && same.view === groupPageView) return;
+  const person = currentPerson();
+  const target = userRole === "admin" ? parsePersonPath(window.location.pathname) : null;
+  if (person && target && target.kind === person.kind && target.id === person.id && target.view === person.view) return;
+  if (!confirmLeaveGroupRates()) {
+    if (person) history.pushState({ klView: "person" }, "", personPath(person.kind, person.id, person.view));
+    else history.pushState({ klView: "group-slots", code: groupSlotDetailCode }, "", groupPath(groupSlotDetailCode, groupPageView));
+    return;
+  }
+  unmountGroupRates();
+  unmountGroupMembers();
+  const route = parseGroupPath(window.location.pathname);
+  if (target) {
+    showPersonPage(target);
+  } else if (route) {
+    showGroupSlotsUI(route.code, { preserveDate: true, view: route.view });
   } else {
+    hidePersonPage();
     hideGroupSlotsUI({ skipHistory: true });
     restoreActiveTabChrome();
+    if (isTabActive("settings") && document.getElementById("settings-panel-rates")?.classList.contains("active")) loadRatesSettings();
+    refreshVisibleView();
   }
 }
 
+function setGroupView(view) {
+  groupPageView = groupView(view);
+  showGroupView(groupPageView, groupSlotDetailCode);
+  setPageChrome(currentTab, {
+    title: groupSlotDetailCode,
+    greeting: groupPageView === "rates" ? "Rates, prizes and price ranges for this group" : "Time slots and bills for the selected day",
+  });
+}
+
+function switchGroupView(view) {
+  if (!groupSlotDetailCode || view === groupPageView || !confirmLeaveGroupRates()) return;
+  history.replaceState(history.state || {}, "", groupPath(groupSlotDetailCode, view));
+  setGroupView(view);
+}
+
 function showGroupSlotsUI(code, opts = {}) {
+  hidePersonPage();
+  if (code !== groupSlotDetailCode) setGroupSummary("");
   groupSlotDetailCode = code;
   const bundle = document.getElementById("mainTabsBundle");
   const page = document.getElementById("page-group-slots");
   if (bundle) bundle.hidden = true;
   if (page) page.hidden = false;
   const titleEl = document.getElementById("groupSlotPageTitle");
-  if (titleEl) titleEl.textContent = `${code} · time slots`;
-  setPageChrome(currentTab, {
-    title: `${code} · slots`,
-    greeting: "Time slots and bills for the selected day",
-  });
+  if (titleEl) titleEl.textContent = code;
+  setGroupView(opts.view);
   const dateEl = document.getElementById("groupSlotPageDate");
-  if (dateEl && !opts.preserveDate) {
+  if (dateEl && (!opts.preserveDate || !dateEl.value)) {
     dateEl.value = getTodayIndiaIso();
   }
   closeSidebar();
@@ -1001,31 +1012,59 @@ function showGroupSlotsUI(code, opts = {}) {
 
 function hideGroupSlotsUI() {
   groupSlotDetailCode = null;
+  groupPageView = "slots";
+  unmountGroupRates();
+  unmountGroupMembers();
   const bundle = document.getElementById("mainTabsBundle");
   const page = document.getElementById("page-group-slots");
   if (bundle) bundle.hidden = false;
   if (page) page.hidden = true;
 }
 
-function openGroupSlotDetail(code) {
+function openGroupSlotDetail(code, view = "slots", preserveDate = false) {
   if (!code) return;
   const c = String(code).trim().toUpperCase();
-  history.pushState({ klView: "group-slots", code: c }, "", `/group/${encodeURIComponent(c)}/slots`);
-  showGroupSlotsUI(c, { skipHistory: true, preserveDate: false });
+  history.pushState({ klView: "group-slots", code: c }, "", groupPath(c, view));
+  showGroupSlotsUI(c, { skipHistory: true, preserveDate, view });
+  window.scrollTo(0, 0);
+}
+
+function reloadSubpage() {
+  return currentPerson() ? reloadPersonPage() : reloadGroupSlotsPage();
 }
 
 function closeGroupSlotsPage() {
+  if (currentPerson()) return closePersonPage();
+  if (!confirmLeaveGroupRates()) return;
+  unmountGroupRates();
+  unmountGroupMembers();
   if (window.history.state && window.history.state.klView === "group-slots") {
     history.back();
   } else {
     history.replaceState({}, "", "/");
     hideGroupSlotsUI();
     restoreActiveTabChrome();
+    refreshVisibleView();
   }
+}
+
+async function editCurrentGroup() {
+  const code = groupSlotDetailCode;
+  if (!code || !settleGroupMembers()) return;
+  await Promise.all([loadGroupsPage(), loadAgents().catch(() => {}), loadManagers().catch(() => {})]);
+  const g = allGroupsData.find((x) => x.code === code);
+  if (!g || groupSlotDetailCode !== code) return showToast("Could not load this group.", "error");
+  openEditModal(g.code, (g.times || []).join(","), (g.agent_ids || []).join(","), (g.manager_ids || []).join(","));
+}
+
+async function deleteCurrentGroup() {
+  if (groupSlotDetailCode) await deleteGroup(groupSlotDetailCode);
 }
 
 async function reloadGroupSlotsPage() {
   if (!groupSlotDetailCode) return;
+  const requested = groupSlotDetailCode;
+  const latest = beginGroupSlotsLoad(requested);
   const dateEl = document.getElementById("groupSlotPageDate");
   const date = dateEl?.value || getTodayIndiaIso();
   const cards = document.getElementById("groupSlotCards");
@@ -1039,18 +1078,25 @@ async function reloadGroupSlotsPage() {
       { headers: getAuthHeaders() }
     );
     if (res.status === 401) return logout();
+    if (requested !== groupSlotDetailCode || !latest()) return;
     if (res.status === 403 || res.status === 404) {
       showToast("Could not load this group.", "error");
+      unmountGroupRates();
+      unmountGroupMembers();
       closeGroupSlotsPage();
       return;
     }
+    if (!res.ok) throw new Error(`Could not load slots (${res.status})`);
     const data = await res.json();
+    if (requested !== groupSlotDetailCode || !latest()) return;
     const titleEl = document.getElementById("groupSlotPageTitle");
-    if (titleEl) titleEl.textContent = `${data.code} · time slots · ${data.date}`;
+    if (titleEl) titleEl.textContent = data.code;
     loadSlotResultsStripForAdmin("groupSlotsResultsBar", data.date);
     renderGroupSlotCards(data);
   } catch (e) {
     console.error(e);
+    if (requested !== groupSlotDetailCode || !latest()) return;
+    groupSlotsLoadFailed();
     if (cards) {
       cards.innerHTML =
         '<p class="empty" style="grid-column:1/-1;text-align:center;padding:24px;">Failed to load.</p>';
@@ -1062,7 +1108,7 @@ function renderGroupSlotCards(data) {
   const cards = document.getElementById("groupSlotCards");
   if (!cards) return;
   const slots = data.slots || [];
-  const dateLabel = escapeHtml(data.date || "");
+  setGroupSummary(groupSlotsSummary(slots));
   const allowBillUpload = canUploadBill();
   if (!slots.length) {
     cards.innerHTML = `<p class="empty" style="grid-column:1/-1;text-align:center;padding:24px;">No time slots configured for this group.</p>`;
@@ -1072,22 +1118,14 @@ function renderGroupSlotCards(data) {
     .map(({ slot, session }) => {
       const slotEsc = escapeHtml(slot);
       if (!session) {
-        return `<article class="slot-card">
-          <h4><span>${slotEsc}</span><span class="badge badge-idle">Idle</span></h4>
-          <p class="slot-card-meta">No session on ${dateLabel}. Final bill can be added once a session exists for this slot.</p>
-        </article>`;
+        return idleSlotCardHtml(slot);
       }
       const statusClass = "badge badge-" + session.status;
       const statusLabel = escapeHtml(String(session.status).replace(/_/g, " "));
       const excelBtn =
         canDownloadExcel() && session.status === "excel_ready" && session.has_excel
           ? `<button type="button" class="btn btn-success btn-sm" onclick="downloadExcel(${session.id})"><i class="fa-solid fa-download"></i> Bot Excel</button>`
-          : session.status === "excel_ready"
-            ? `<span class="badge badge-excel_ready">Excel ready</span>`
-            : "";
-      const endedRow = session.ended_at
-        ? `<span><strong>Ended:</strong> ${escapeHtml(formatSessionDateTime(session.ended_at))}</span>`
-        : "";
+          : "";
       const inAppBilling =
         typeof renderSessionBillingActionsHtml === "function"
           ? renderSessionBillingActionsHtml(
@@ -1103,7 +1141,7 @@ function renderGroupSlotCards(data) {
         <div class="slot-bill-block">
           <p class="slot-bill-label"><strong>Manual bill image</strong></p>
           <div class="slot-bill-thumb-wrap">
-            <img src="${vUrl}" alt="" class="slot-bill-thumb" loading="lazy" onclick="openBillPreview(${session.id})" />
+            <img src="${vUrl}" alt="Manual bill for ${slotEsc}" class="slot-bill-thumb" loading="lazy" onclick="openBillPreview(${session.id})" />
           </div>
           <div class="slot-card-actions slot-bill-actions">
             <button type="button" class="btn btn-secondary btn-sm" onclick="openBillPreview(${session.id})"><i class="fa-solid fa-eye"></i> View</button>
@@ -1117,8 +1155,8 @@ function renderGroupSlotCards(data) {
         </div>`;
       } else if (allowBillUpload) {
         billBlock = `
-        <details class="slot-bill-block" style="margin-top:8px">
-          <summary class="muted small" style="cursor:pointer">Manual bill image fallback</summary>
+        <details class="slot-bill-block">
+          <summary class="muted small">Manual bill image (optional)</summary>
           <div style="margin-top:8px">
             <button type="button" class="btn btn-secondary btn-sm" onclick="triggerBillUpload(${session.id})"><i class="fa-solid fa-upload"></i> Upload image</button>
           </div>
@@ -1127,18 +1165,13 @@ function renderGroupSlotCards(data) {
 
       return `<article class="slot-card">
         <h4><span>${slotEsc}</span><span class="${statusClass}">${statusLabel}</span></h4>
-        <div class="slot-card-meta">
-          <span><strong>Messages:</strong> ${session.message_count ?? 0}</span>
-          <span><strong>Owner:</strong> ${escapeHtml(session.owner_phone || "—")}</span>
-          ${session.slot_result ? `<span><strong>Result:</strong> <code>${escapeHtml(session.slot_result)}</code></span>` : ""}
-          <span><strong>Started:</strong> ${escapeHtml(formatSessionDateTime(session.created_at))}</span>
-          ${endedRow}
-        </div>
-        <div class="slot-card-actions" style="flex-wrap:wrap;gap:6px">${excelBtn}${inAppBilling}</div>
+        ${slotMetaHtml(session, data.date)}
+        ${excelBtn || inAppBilling ? `<div class="slot-card-actions">${excelBtn}${inAppBilling}</div>` : ""}
         ${billBlock}
       </article>`;
     })
     .join("");
+  promotePrimarySlotActions(cards);
 }
 
 async function loadMyGroups() {
@@ -1186,8 +1219,8 @@ async function loadAgents() {
   const res = await fetch("/api/agents", { headers: getAuthHeaders() });
   if (res.status === 401) return logout();
   if (res.status === 403) return;
+  if (!res.ok) return peopleLoaded("agents", false);
   agentsData = await res.json();
-  renderAgentCheckboxes("addGroupAgentCheckboxes");
   renderAgentsTable();
 }
 
@@ -1196,56 +1229,22 @@ async function loadManagers() {
   const res = await fetch("/api/managers", { headers: getAuthHeaders() });
   if (res.status === 401) return logout();
   if (res.status === 403) return;
+  if (!res.ok) return peopleLoaded("managers", false);
   managersData = await res.json();
-  renderManagerCheckboxes("addGroupManagerCheckboxes");
+  await loadCustomRoles();
   renderManagersTable();
 }
 
-async function loadManagersPage() {
-  if (userRole !== "admin") return;
-  const dateInput = document.getElementById("managerDetailDate");
-  if (dateInput && !dateInput.value) {
-    dateInput.value = getTodayIndiaIso();
-  }
-  await loadManagers();
-  if (selectedManagerId) await selectManager(selectedManagerId);
-}
+const loadManagersPage = () => loadPeoplePage("managers");
+const renderManagersTable = () => peopleLoaded("managers", true);
 
-function renderManagersTable() {
-  const wrap = document.getElementById("managersCards");
-  if (!wrap) return;
-  if (!managersData.length) {
-    wrap.innerHTML = `<div class="empty-state"><p>No managers yet.</p><button type="button" class="btn btn-primary" onclick="openCreateManagerModal()"><i class="fa-solid fa-plus"></i> Create manager</button></div>`;
-    return;
-  }
-  wrap.innerHTML = managersData
-    .map((m) => {
-      const selected = selectedManagerId === m.id ? " is-selected" : "";
-      return `<article class="entity-card entity-card--agent${selected}" role="button" tabindex="0" data-manager-id="${m.id}">
-        <div class="entity-card-top">
-          <div class="entity-avatar" aria-hidden="true">${escapeHtml((m.username || m.phone || "?").slice(0, 1).toUpperCase())}</div>
-          <div>
-            <h3>${escapeHtml(m.username || "Manager")}</h3>
-            <p class="muted">${escapeHtml(m.phone || "—")}</p>
-          </div>
-        </div>
-        <div class="entity-card-meta">Created ${m.created_at ? new Date(m.created_at).toLocaleDateString() : "—"}</div>
-        <div class="entity-card-actions">
-          <button type="button" class="btn btn-primary btn-sm" onclick="event.stopPropagation();selectManager(${m.id})"><i class="fa-solid fa-eye"></i> Open</button>
-          <button type="button" class="btn btn-secondary btn-sm" onclick="event.stopPropagation();resetManagerPassword(${m.id})"><i class="fa-solid fa-key"></i></button>
-          <button type="button" class="btn btn-danger btn-sm" onclick="event.stopPropagation();deleteManager(${m.id})"><i class="fa-solid fa-trash"></i></button>
-        </div>
-      </article>`;
-    })
-    .join("");
-}
-
-function openCreateManagerModal() {
+function openCreateManagerModal(roleId = null) {
   const modal = document.getElementById("createManagerModal");
   if (!modal) return;
   document.getElementById("newManagerUsername").value = "";
   document.getElementById("newManagerPhone").value = "";
   document.getElementById("newManagerPassword").value = "";
+  document.getElementById("newManagerRole").innerHTML = roleOptionsHtml(roleId);
   modal.classList.add("show");
   document.getElementById("newManagerUsername").focus();
 }
@@ -1264,11 +1263,12 @@ async function createManager() {
   const res = await fetch("/api/managers", {
     method: "POST",
     headers: getAuthHeaders(),
-    body: JSON.stringify({ username, phone, password }),
+    body: JSON.stringify({ username, phone, password, roleId: Number(document.getElementById("newManagerRole").value) || null }),
   });
   const data = await res.json();
   if (!res.ok) return showToast(data.error || "Failed to create manager", "error");
-  showToast("Manager created");
+  showToast(`${roleNameOf(data.manager)} created`);
+  if (isTabActive("settings")) await loadPermissionsSettings();
   closeCreateManagerModal();
   await loadManagersPage();
   await loadGroupsPage();
@@ -1281,77 +1281,12 @@ async function deleteManager(id) {
   const data = await res.json();
   if (!res.ok) return showToast(data.error || "Failed to delete manager", "error");
   showToast("Manager deleted");
-  if (selectedManagerId === Number(id)) {
-    selectedManagerId = null;
-    const card = document.getElementById("managerDetailCard");
-    if (card) card.hidden = true;
-  }
+  personDeleted("managers", id);
   await loadManagersPage();
   await loadGroupsPage();
 }
 
-async function selectManager(id) {
-  selectedManagerId = Number(id);
-  renderManagersTable();
-  const card = document.getElementById("managerDetailCard");
-  const dateInput = document.getElementById("managerDetailDate");
-  if (!card) return;
-  card.hidden = false;
-  if (dateInput && !dateInput.value) {
-    dateInput.value = getTodayIndiaIso();
-  }
-  await reloadSelectedManagerDetail();
-  card.scrollIntoView({ behavior: "smooth", block: "start" });
-}
-
-async function reloadSelectedManagerDetail() {
-  if (!selectedManagerId) return;
-  const date = document.getElementById("managerDetailDate")?.value || "";
-  const res = await fetch(
-    `/api/managers/${selectedManagerId}?date=${encodeURIComponent(date)}`,
-    { headers: getAuthHeaders() }
-  );
-  if (res.status === 401) return logout();
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    return showToast(data.error || "Failed to load manager details", "error");
-  }
-  const data = await res.json();
-  const manager = data.manager || {};
-  document.getElementById("managerDetailTitle").textContent =
-    `Manager · ${manager.username || manager.phone || "#" + manager.id}`;
-  document.getElementById("managerDetailMeta").innerHTML = `
-    <div><strong>Username:</strong> ${escapeHtml(manager.username || "—")}</div>
-    <div><strong>Phone:</strong> ${escapeHtml(manager.phone || "—")}</div>
-    <div><strong>Created:</strong> ${manager.created_at ? new Date(manager.created_at).toLocaleString() : "—"}</div>
-  `;
-  const summary = data.summary || {};
-  document.getElementById("managerDetailSummary").innerHTML = `
-    <div class="stat-card"><div class="stat-info"><h3>${summary.totalGroups ?? 0}</h3><p>Assigned groups</p></div></div>
-    <div class="stat-card"><div class="stat-info"><h3>${summary.activeSessions ?? 0}</h3><p>Active sessions</p></div></div>
-    <div class="stat-card"><div class="stat-info"><h3>${summary.endedToday ?? 0}</h3><p>Excel ready</p></div></div>
-    <div class="stat-card"><div class="stat-info"><h3>${summary.totalMessagesToday ?? 0}</h3><p>Messages</p></div></div>
-  `;
-  const tbody = document.getElementById("managerDetailGroups");
-  const groups = data.groups || [];
-  if (!groups.length) {
-    tbody.innerHTML =
-      '<tr><td colspan="6" class="empty">No groups assigned yet. Assign this manager from the Groups tab.</td></tr>';
-    return;
-  }
-  tbody.innerHTML = groups
-    .map(
-      (g) => `<tr>
-      <td><strong>${escapeHtml(g.code)}</strong></td>
-      <td>${escapeHtml((g.times || []).join(", ") || "—")}</td>
-      <td>${g.totalSessions ?? 0}</td>
-      <td>${g.activeSessions ?? 0}</td>
-      <td>${g.excelReady ?? 0}</td>
-      <td>${g.totalMessages ?? 0}</td>
-    </tr>`
-    )
-    .join("");
-}
+const selectManager = (id) => openPersonPage("managers", id);
 
 async function resetManagerPassword(id) {
   const newPassword = prompt("Enter new password for this manager (min 4 chars):");
@@ -1378,94 +1313,185 @@ async function loadPermissionsSettings() {
   const res = await fetch("/api/settings/permissions", { headers: getAuthHeaders() });
   if (!res.ok) return;
   const data = await res.json();
-  const toggle = document.getElementById("managersCanEditGroupsToggle");
-  if (toggle) toggle.checked = Boolean(data.managers_can_edit_groups);
-  const tbody = document.querySelector("#permissionsMatrix tbody");
-  if (!tbody) return;
-  const rows = [
-    ["See Excel ready status", data.matrix?.excel_status],
-    ["Download Excel / reports", data.matrix?.excel_download],
-    ["View / download bills", data.matrix?.bill_view_download],
-    ["Upload / remove bills", data.matrix?.bill_upload],
-    ["Edit groups", data.matrix?.edit_groups],
-    ["Manage agents & managers", data.matrix?.manage_staff],
-  ];
-  const cell = (v) => (v ? "Yes" : "No");
-  tbody.innerHTML = rows
-    .map(
-      ([label, m]) => `<tr>
-      <td>${escapeHtml(label)}</td>
-      <td>${cell(m?.admin)}</td>
-      <td>${cell(m?.manager)}</td>
-      <td>${cell(m?.agent)}</td>
-    </tr>`
-    )
-    .join("");
+  rolePermissionDefinitions = Array.isArray(data.definitions) ? data.definitions : [];
+  customRoles = Array.isArray(data.customRoles) ? data.customRoles : [];
+  renderPermissionsMatrix(data.permissions || {});
 }
 
-async function saveManagersCanEditGroups() {
-  const toggle = document.getElementById("managersCanEditGroupsToggle");
-  const enabled = Boolean(toggle?.checked);
+let rolePermissionDefinitions = [];
+let customRoles = [];
+
+async function rolesApi(url, method = "GET", body) {
+  const res = await fetch(url, { method, headers: getAuthHeaders(), body: body === undefined ? undefined : JSON.stringify(body) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || "Something went wrong");
+  return data;
+}
+async function loadCustomRoles() {
+  try { customRoles = (await rolesApi("/api/roles")).roles || []; } catch { /* keep the previous list */ }
+}
+function roleNameOf(m) {
+  if (!m?.custom_role_id) return "Manager";
+  return customRoles.find((r) => r.id === m.custom_role_id)?.name || "Custom role";
+}
+function roleOptionsHtml(selected) {
+  return `<option value="">Manager</option>` + customRoles
+    .map((r) => `<option value="${r.id}" ${r.id === selected ? "selected" : ""}>${escapeHtml(r.name)}</option>`).join("");
+}
+async function changeManagerRole(id, select) {
+  const current = (currentPerson()?.person || managersData.find((m) => m.id === id))?.custom_role_id ?? "";
+  if (!confirm(`Change this user's role to "${select.selectedOptions[0].text}"? Their permissions change immediately.`)) {
+    select.value = String(current);
+    return;
+  }
+  select.disabled = true;
+  let saved = current;
+  try {
+    const { manager } = await rolesApi(`/api/managers/${id}/role`, "PUT", { roleId: Number(select.value) || null });
+    saved = manager.custom_role_id ?? "";
+    if (currentPerson()?.id === id && currentPerson().person) currentPerson().person.custom_role_id = manager.custom_role_id;
+    showToast(`Role changed to ${roleNameOf(manager)}`);
+  } catch (err) { showToast(err.message, "error"); }
+  select.value = String(saved);
+  await loadManagersPage();
+  select.disabled = false;
+}
+async function createCustomRole() {
+  const input = document.getElementById("newRoleName");
+  try {
+    const { role } = await rolesApi("/api/roles", "POST", { name: input.value });
+    input.value = "";
+    showToast(`Role "${role.name}" created`);
+    await loadPermissionsSettings();
+  } catch (err) { showToast(err.message, "error"); input.focus(); }
+}
+async function renameCustomRole(id) {
+  const role = customRoles.find((r) => r.id === id);
+  const name = role && prompt("New role name", role.name);
+  if (!name || name.trim() === role.name) return;
+  try {
+    await rolesApi(`/api/roles/${id}`, "PATCH", { name });
+    showToast("Role renamed");
+    await loadPermissionsSettings();
+  } catch (err) { showToast(err.message, "error"); }
+}
+async function deleteCustomRole(id) {
+  const role = customRoles.find((r) => r.id === id);
+  if (!role) return;
+  if (role.userCount) return showToast(`"${role.name}" is assigned to ${role.userCount} user(s). Change their role on the Managers page first.`, "error");
+  if (!confirm(`Delete the role "${role.name}"?`)) return;
+  try {
+    await rolesApi(`/api/roles/${id}`, "DELETE");
+    showToast("Role deleted");
+  } catch (err) { showToast(err.message, "error"); }
+  await loadPermissionsSettings();
+}
+async function saveCustomRolePermission(input) {
+  const id = Number(input.dataset.customRole);
+  const key = input.dataset.permKey;
+  const enabled = input.checked;
+  input.disabled = true;
+  try {
+    const { role } = await rolesApi(`/api/roles/${id}`, "PATCH", { permissions: { [key]: enabled } });
+    customRoles = customRoles.map((r) => (r.id === id ? role : r));
+    const label = rolePermissionDefinitions.find((d) => d.key === key)?.label || key;
+    showToast(`${role.name} ${enabled ? "can now" : "can no longer"}: ${label}`);
+  } catch (err) {
+    input.checked = !enabled;
+    showToast(err.message, "error");
+  }
+  input.disabled = false;
+}
+
+function renderPermissionsMatrix(perms) {
+  const tbody = document.querySelector("#permissionsMatrix tbody");
+  if (!tbody) return;
+  const table = document.getElementById("permissionsMatrix");
+  table.classList.toggle("has-custom-roles", customRoles.length > 0);
+  const narrow = window.innerWidth <= 800;
+  table.style.minWidth = customRoles.length ? `${narrow ? 150 + 72 * (3 + customRoles.length) : 220 + 92 * 3 + 120 * customRoles.length}px` : "";
+  table.querySelector("thead").innerHTML = `<tr><th>Capability</th><th>Admin</th><th>Manager</th><th>Agent</th>${customRoles
+    .map((r) => `<th class="perm-custom-col">${escapeHtml(r.name)}</th>`).join("")}</tr>`;
+  document.getElementById("customRolesList").innerHTML = customRoles.map((r) => {
+    const n = escapeHtml(r.name);
+    return `<div class="role-item"><strong>${n}</strong><span class="muted">${r.userCount} user${r.userCount === 1 ? "" : "s"}</span>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="openCreateManagerModal(${r.id})"><i class="fa-solid fa-user-plus"></i> Add user</button>
+      <button type="button" class="btn btn-secondary btn-sm" onclick="renameCustomRole(${r.id})" aria-label="Rename ${n}" title="Rename"><i class="fa-solid fa-pen"></i></button>
+      <button type="button" class="btn btn-danger btn-sm" onclick="deleteCustomRole(${r.id})" aria-label="Delete ${n}" title="Delete"><i class="fa-solid fa-trash"></i></button></div>`;
+  }).join("");
+  const box = (role, def) => {
+    const locked = role === "agent" && def.agentLocked;
+    const checked = Boolean(perms?.[role]?.[def.key]);
+    return `<label class="perm-toggle" title="${locked ? "Admin-only for agents" : ""}">
+      <input type="checkbox" data-perm-role="${role}" data-perm-key="${escapeHtml(def.key)}"
+        ${checked ? "checked" : ""} ${locked ? "disabled" : ""}
+        onchange="saveRolePermission(this)" aria-label="${escapeHtml(`${role} – ${def.label}`)}">
+    </label>`;
+  };
+  const rows = rolePermissionDefinitions.map(
+    (def) => `<tr>
+      <td>${escapeHtml(def.label)}</td>
+      <td><label class="perm-toggle"><input type="checkbox" checked disabled aria-label="Admin always allowed"></label></td>
+      <td>${box("manager", def)}</td>
+      <td>${box("agent", def)}</td>
+      ${customRoles.map((r) => `<td><label class="perm-toggle"><input type="checkbox" data-custom-role="${r.id}" data-perm-key="${escapeHtml(def.key)}"
+        ${r.permissions[def.key] ? "checked" : ""} onchange="saveCustomRolePermission(this)" aria-label="${escapeHtml(`${r.name} – ${def.label}`)}"></label></td>`).join("")}
+    </tr>`
+  );
+  rows.push(`<tr>
+      <td>Manage agents, managers &amp; groups</td>
+      <td><label class="perm-toggle"><input type="checkbox" checked disabled></label></td>
+      <td><label class="perm-toggle"><input type="checkbox" disabled></label></td>
+      <td><label class="perm-toggle"><input type="checkbox" disabled></label></td>
+      ${customRoles.map(() => `<td><label class="perm-toggle"><input type="checkbox" disabled aria-label="Admin only"></label></td>`).join("")}
+    </tr>`);
+  tbody.innerHTML = rows.join("");
+}
+
+async function postRolePermissions(patch) {
   const res = await fetch("/api/settings/permissions", {
     method: "POST",
     headers: getAuthHeaders(),
-    body: JSON.stringify({ managers_can_edit_groups: enabled }),
+    body: JSON.stringify({ permissions: patch }),
   });
   const data = await res.json().catch(() => ({}));
-  if (!res.ok) return showToast(data.error || "Failed to save", "error");
-  showToast(enabled ? "Managers can edit assigned groups" : "Managers cannot edit groups");
-  await loadPermissionsSettings();
+  if (!res.ok) throw new Error(data.error || "Failed to save");
+  return data;
 }
 
-async function loadAgentsPage() {
-  if (userRole !== "admin") return;
-  const dateInput = document.getElementById("agentDetailDate");
-  if (dateInput && !dateInput.value) {
-    dateInput.value = getTodayIndiaIso();
-  }
-  await loadAgents();
-  if (selectedAgentId) {
-    await selectAgent(selectedAgentId);
+async function saveRolePermission(input) {
+  const role = input.dataset.permRole;
+  const key = input.dataset.permKey;
+  const enabled = input.checked;
+  input.disabled = true;
+  try {
+    const data = await postRolePermissions({ [role]: { [key]: enabled } });
+    renderPermissionsMatrix(data.permissions);
+    const label = rolePermissionDefinitions.find((d) => d.key === key)?.label || key;
+    showToast(`${role === "manager" ? "Managers" : "Agents"} ${enabled ? "can now" : "can no longer"}: ${label}`);
+  } catch (err) {
+    input.checked = !enabled;
+    input.disabled = false;
+    showToast(err.message, "error");
   }
 }
 
-function renderAgentsTable() {
-  const wrap = document.getElementById("agentsCards");
-  const tbody = document.getElementById("agentsAdminTable");
-  if (!wrap && !tbody) return;
-  if (!agentsData.length) {
-    if (wrap) wrap.innerHTML = `<div class="empty-state"><p>No agents yet.</p><button type="button" class="btn btn-primary" onclick="openCreateAgentModal()"><i class="fa-solid fa-plus"></i> Create agent</button></div>`;
-    if (tbody) tbody.innerHTML = "";
-    return;
-  }
-  if (wrap) {
-    wrap.innerHTML = agentsData
-      .map((a) => {
-        const selected = selectedAgentId === a.id ? " is-selected" : "";
-        return `<article class="entity-card entity-card--agent${selected}" role="button" tabindex="0" data-agent-id="${a.id}">
-          <div class="entity-card-top">
-            <div class="entity-avatar" aria-hidden="true">${escapeHtml((a.username || a.phone || "?").slice(0, 1).toUpperCase())}</div>
-            <div>
-              <h3>${escapeHtml(a.username || "Agent")}</h3>
-              <p class="muted">${escapeHtml(a.phone || "—")}</p>
-            </div>
-          </div>
-          <div class="entity-card-meta">Created ${a.created_at ? new Date(a.created_at).toLocaleDateString() : "—"}</div>
-          <div class="entity-card-actions">
-            <button type="button" class="btn btn-primary btn-sm" onclick="event.stopPropagation();selectAgent(${a.id})"><i class="fa-solid fa-eye"></i> Open</button>
-            <button type="button" class="btn btn-secondary btn-sm" onclick="event.stopPropagation();resetAgentPassword(${a.id})"><i class="fa-solid fa-key"></i></button>
-            <button type="button" class="btn btn-danger btn-sm" onclick="event.stopPropagation();deleteAgent(${a.id})"><i class="fa-solid fa-trash"></i></button>
-          </div>
-        </article>`;
-      })
-      .join("");
-  }
-  if (tbody) {
-    tbody.innerHTML = agentsData
-      .map((a) => `<tr><td>${a.id}</td><td>${escapeHtml(a.username || "")}</td><td>${escapeHtml(a.phone || "")}</td></tr>`)
-      .join("");
+async function resetRolePermissions() {
+  if (!confirm("Reset all manager and agent permissions to the defaults?")) return;
+  try {
+    const res = await fetch("/api/settings/permissions", { headers: getAuthHeaders() });
+    const current = await res.json();
+    if (!res.ok || !current.defaults) throw new Error(current.error || "Could not load defaults");
+    const data = await postRolePermissions(current.defaults);
+    renderPermissionsMatrix(data.permissions);
+    showToast("Permissions reset to defaults");
+  } catch (err) {
+    showToast(err.message, "error");
   }
 }
+
+const loadAgentsPage = () => loadPeoplePage("agents");
+const renderAgentsTable = () => peopleLoaded("agents", true);
 
 function openCreateAgentModal() {
   const modal = document.getElementById("createAgentModal");
@@ -1509,77 +1535,12 @@ async function deleteAgent(id) {
   const data = await res.json();
   if (!res.ok) return showToast(data.error || "Failed to delete agent", "error");
   showToast("Agent deleted");
-  if (selectedAgentId === Number(id)) {
-    selectedAgentId = null;
-    const card = document.getElementById("agentDetailCard");
-    if (card) card.hidden = true;
-  }
+  personDeleted("agents", id);
   await loadAgentsPage();
   await loadGroupsPage();
 }
 
-async function selectAgent(id) {
-  selectedAgentId = Number(id);
-  renderAgentsTable();
-  const card = document.getElementById("agentDetailCard");
-  const dateInput = document.getElementById("agentDetailDate");
-  if (!card) return;
-  card.hidden = false;
-  if (dateInput && !dateInput.value) {
-    dateInput.value = getTodayIndiaIso();
-  }
-  await reloadSelectedAgentDetail();
-  card.scrollIntoView({ behavior: "smooth", block: "start" });
-}
-
-async function reloadSelectedAgentDetail() {
-  if (!selectedAgentId) return;
-  const date = document.getElementById("agentDetailDate")?.value || "";
-  const res = await fetch(
-    `/api/agents/${selectedAgentId}?date=${encodeURIComponent(date)}`,
-    { headers: getAuthHeaders() }
-  );
-  if (res.status === 401) return logout();
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}));
-    return showToast(data.error || "Failed to load agent details", "error");
-  }
-  const data = await res.json();
-  const agent = data.agent || {};
-  document.getElementById("agentDetailTitle").textContent =
-    `Agent · ${agent.username || agent.phone || "#" + agent.id}`;
-  document.getElementById("agentDetailMeta").innerHTML = `
-    <div><strong>Username:</strong> ${escapeHtml(agent.username || "—")}</div>
-    <div><strong>Phone:</strong> ${escapeHtml(agent.phone || "—")}</div>
-    <div><strong>Created:</strong> ${agent.created_at ? new Date(agent.created_at).toLocaleString() : "—"}</div>
-  `;
-  const summary = data.summary || {};
-  document.getElementById("agentDetailSummary").innerHTML = `
-    <div class="stat-card"><div class="stat-info"><h3>${summary.totalGroups ?? 0}</h3><p>Assigned groups</p></div></div>
-    <div class="stat-card"><div class="stat-info"><h3>${summary.activeSessions ?? 0}</h3><p>Active sessions</p></div></div>
-    <div class="stat-card"><div class="stat-info"><h3>${summary.endedToday ?? 0}</h3><p>Excel ready</p></div></div>
-    <div class="stat-card"><div class="stat-info"><h3>${summary.totalMessagesToday ?? 0}</h3><p>Messages</p></div></div>
-  `;
-  const tbody = document.getElementById("agentDetailGroups");
-  const groups = data.groups || [];
-  if (!groups.length) {
-    tbody.innerHTML =
-      '<tr><td colspan="6" class="empty">No groups assigned yet. Assign this agent from the Groups tab.</td></tr>';
-    return;
-  }
-  tbody.innerHTML = groups
-    .map(
-      (g) => `<tr>
-      <td><strong>${escapeHtml(g.code)}</strong></td>
-      <td>${escapeHtml((g.times || []).join(", ") || "—")}</td>
-      <td>${g.totalSessions ?? 0}</td>
-      <td>${g.activeSessions ?? 0}</td>
-      <td>${g.excelReady ?? 0}</td>
-      <td>${g.totalMessages ?? 0}</td>
-    </tr>`
-    )
-    .join("");
-}
+const selectAgent = (id) => openPersonPage("agents", id);
 
 async function resetAgentPassword(id) {
   const newPassword = prompt("Enter new password for this agent (min 4 chars):");
@@ -1661,18 +1622,13 @@ function renderGroupsCards() {
       return `<article class="entity-card entity-card--group" data-open-group="${gc}" role="button" tabindex="0">
         <div class="entity-card-top">
           <h3>${gc}</h3>
-          <button type="button" class="btn btn-secondary btn-sm" data-open-group="${gc}" title="Open slots">
-            <i class="fa-solid fa-clock"></i>
-          </button>
         </div>
         <p class="entity-card-times"><i class="fa-solid fa-clock"></i> ${times}</p>
         <p class="entity-card-agents muted">Agents: ${agents}</p>
         ${managersLine}
         ${renderSessionAccordion({ ...sess, group_code: g.code })}
         <div class="entity-card-actions">
-          <button type="button" class="btn btn-primary btn-sm" data-group-action="edit" data-code="${gc}"><i class="fa-solid fa-pen"></i> Edit</button>
-          <button type="button" class="btn btn-success btn-sm" data-group-action="report" data-code="${gc}"><i class="fa-solid fa-chart-bar"></i></button>
-          <button type="button" class="btn btn-danger btn-sm" data-group-action="delete" data-code="${gc}"><i class="fa-solid fa-trash"></i></button>
+          <button type="button" class="btn btn-success btn-sm" data-group-action="report" data-code="${gc}"><i class="fa-solid fa-chart-bar"></i> Report</button>
         </div>
       </article>`;
     })
@@ -1701,9 +1657,7 @@ function renderGroupTableRow(g) {
     <td class="groups-today-cell">${todaySummaryCell(g.code)}</td>
     <td>${escapeHtml(created)}</td>
     <td class="actions">
-      <button type="button" class="btn btn-primary btn-sm" data-group-action="edit" data-code="${gc}" title="Edit" aria-label="Edit ${gc}"><i class="fa-solid fa-pen"></i></button>
-      <button type="button" class="btn btn-danger btn-sm" data-group-action="delete" data-code="${gc}" title="Delete" aria-label="Delete ${gc}"><i class="fa-solid fa-trash"></i></button>
-      <button type="button" class="btn btn-success btn-sm" data-group-action="report" data-code="${gc}" title="Group report" aria-label="Download ${gc} group report"><i class="fa-solid fa-chart-bar"></i></button>
+      <button type="button" class="btn btn-success btn-sm" data-group-action="report" data-code="${gc}" title="Group report" aria-label="Download ${gc} group report"><i class="fa-solid fa-chart-bar"></i> Report</button>
     </td>
   </tr>`;
 }
@@ -1715,17 +1669,6 @@ function handleGroupActionClick(e) {
   const code = btn.getAttribute("data-code");
   const action = btn.getAttribute("data-group-action");
   if (action === "report") return downloadGroupReport(code);
-  if (action === "delete") return deleteGroup(code);
-  if (action === "edit") {
-    const g = allGroupsData.find((x) => x.code === code);
-    if (!g) return;
-    openEditModal(
-      g.code,
-      (g.times || []).join(","),
-      (g.agent_ids || []).join(","),
-      (g.manager_ids || []).join(",")
-    );
-  }
 }
 
 async function loadGroupsPage() {
@@ -1742,6 +1685,8 @@ async function loadGroupsPage() {
     }
   }
   renderGroupsCards();
+  renderPeople("agents");
+  renderPeople("managers");
 }
 
 async function addGroup() {
@@ -1772,14 +1717,23 @@ async function addGroup() {
 }
 
 async function deleteGroup(code) {
-  if (!confirm(`Delete group "${code}"?`)) return;
+  if (!confirm(`Delete group "${code}"?`)) return false;
   const res = await fetch(`/api/groups/${encodeURIComponent(code)}`, { method: "DELETE", headers: getAuthHeaders() });
   const data = await res.json();
-  if (!res.ok) return showToast(data.error || "Failed to delete", "error");
+  if (!res.ok) {
+    showToast(data.error || "Failed to delete", "error");
+    return false;
+  }
   showToast("Group deleted");
+  if (groupSlotDetailCode === code) {
+    unmountGroupRates();
+    unmountGroupMembers();
+    closeGroupSlotsPage();
+  }
   await loadGroupsPage();
   await loadDashboard();
   await loadAllSessions();
+  return true;
 }
 
 function openEditModal(code, timesCsv, agentCsv = "", managerCsv = "") {
@@ -1804,19 +1758,28 @@ async function saveEditGroup() {
   const oldCode = document.getElementById("editOldCode").value;
   const newCode = document.getElementById("editCode").value.trim();
   const times = [...document.querySelectorAll("#editCheckboxes input[type=checkbox]:checked")].map((x) => x.value);
-  const agentIds = getSelectedAgentIds("#editGroupAgentCheckboxes");
-  const managerIds = getSelectedManagerIds("#editGroupManagerCheckboxes");
+  const members = {};
+  const agents = getAssignPicker("editGroupAgentCheckboxes"), managers = getAssignPicker("editGroupManagerCheckboxes");
+  if (agents.changes()) members.agents = agents.diff();
+  if (managers.changes()) members.managers = managers.diff();
   if (!newCode || !times.length) return showToast("Enter group code and select time slots.", "error");
+  // Renaming reloads the rates panel, so unsaved edits there would be lost.
+  if (groupSlotDetailCode === oldCode && newCode.toUpperCase() !== oldCode && !confirmLeaveGroupRates()) return;
 
   const res = await fetch(`/api/groups/${encodeURIComponent(oldCode)}`, {
     method: "PUT",
     headers: getAuthHeaders(),
-    body: JSON.stringify({ newCode, times, agentIds, managerIds }),
+    body: JSON.stringify({ newCode, times, members: Object.keys(members).length ? members : undefined }),
   });
   const data = await res.json();
   if (!res.ok) return showToast(data.error || "Failed to update group", "error");
   showToast("Group updated");
   closeModal();
+  if (groupSlotDetailCode === oldCode) {
+    const saved = newCode.toUpperCase();
+    if (saved !== oldCode) history.replaceState(history.state || {}, "", groupPath(saved, groupPageView));
+    showGroupSlotsUI(saved, { preserveDate: true, view: groupPageView });
+  }
   await loadGroupsPage();
   await loadDashboard();
 }
@@ -2023,10 +1986,18 @@ async function loadKlReportPage() {
   const balEl = document.getElementById("klStatBalance");
   balEl.textContent = fmtKl(ov.balance);
   balEl.className = ov.balance > 0 ? "kl-pos" : ov.balance < 0 ? "kl-neg" : "";
+  const accEl = document.getElementById("klStatAccuracy");
+  const accDetailEl = document.getElementById("klStatAccuracyDetail");
+  if (accEl) accEl.textContent = ov.accuracyPct == null ? "—" : `${ov.accuracyPct}%`;
+  if (accDetailEl) {
+    accDetailEl.textContent = ov.reviewedSi
+      ? `SI accuracy · ${ov.correctSi}/${ov.reviewedSi} correct, ${ov.editedSi} edited`
+      : "SI accuracy (approved without edits)";
+  }
 
   const sessTbody = document.getElementById("klRepBySessionTable");
   if (!data.bySession?.length) {
-    sessTbody.innerHTML = `<tr><td colspan="10" class="empty">No uploaded Model Excel sessions in this filter range.</td></tr>`;
+    sessTbody.innerHTML = `<tr><td colspan="11" class="empty">No uploaded Model Excel sessions in this filter range.</td></tr>`;
   } else {
     sessTbody.innerHTML = data.bySession
       .map((s) => {
@@ -2041,6 +2012,9 @@ async function loadKlReportPage() {
           <td><strong>${escapeHtml(s.groupCode)}</strong></td>
           <td>${s.result4d ? `<code>${escapeHtml(s.result4d)}</code>` : `<span class="muted">Pending</span>`}</td>
           <td>${valBadge}</td>
+          <td class="kl-col-num" title="${s.correctSi ?? 0} correct · ${s.editedSi ?? 0} edited">${
+            s.accuracyPct == null ? `<span class="muted">—</span>` : `${s.accuracyPct}%`
+          }</td>
           <td class="kl-col-num">${fmtKl(s.qty)}</td>
           <td class="kl-col-num">${fmtKl(s.tRate)}</td>
           <td class="kl-col-num">${fmtKl(s.prize)}</td>
@@ -2123,38 +2097,18 @@ async function exportKlReport(format) {
   }
 }
 
+let defaultRatesEditor = null;
 async function loadRatesSettings() {
   const grid = document.getElementById("ratesSettingsGrid");
-  if (!grid || userRole !== "admin") return;
-  const res = await fetch("/api/settings/rates", { headers: getAuthHeaders() });
-  if (!res.ok) return;
-  const data = await res.json();
-  const rates = data.defaultConfig?.rates || {};
-  const keys = data.ticketKeys || Object.keys(rates);
-  grid.innerHTML = keys
-    .map(
-      (k) => `
-      <div class="form-group">
-        <label>${escapeHtml(k)}</label>
-        <input type="number" step="any" min="0" class="input input-sm js-rate-inp" data-ticket="${escapeHtml(k)}" value="${escapeHtml(rates[k] ?? 0)}">
-      </div>`
-    )
-    .join("");
-}
-
-async function saveRatesSettings() {
-  const inputs = document.querySelectorAll("#ratesSettingsGrid .js-rate-inp");
-  const rates = {};
-  inputs.forEach((inp) => {
-    rates[inp.dataset.ticket] = Number(inp.value);
-  });
-  const res = await fetch("/api/settings/rates", {
-    method: "PUT",
-    headers: getAuthHeaders(),
-    body: JSON.stringify({ rates }),
-  });
-  const data = await res.json().catch(() => ({}));
-  if (!res.ok) return showToast(data.error || "Failed to save rates", "error");
-  showToast("Organization ticket rates saved!");
+  const list = document.getElementById("ratesCustomGroups");
+  if (!grid || !list || userRole !== "admin") return;
+  list.onclick = (e) => {
+    const b = e.target.closest("[data-open-rates]");
+    if (!b) return;
+    if (defaultRatesEditor?.isDirty() && !confirm("You have unsaved default rate changes. Leave without saving?")) return;
+    defaultRatesEditor?.discard();
+    openGroupSlotDetail(b.getAttribute("data-open-rates"), "rates");
+  };
+  defaultRatesEditor = await mountDefaultRatesEditor(grid, list);
 }
 

@@ -12,6 +12,7 @@ const {
   canAdvanceNextSi,
   expectedDigitsForBoard,
   renderSessionBillingActionsHtml,
+  siAccuracyText,
   todayIndiaIso,
 } = require("../public/validation-modal");
 
@@ -118,6 +119,105 @@ describe("billing-ui: RunValidation state rules & role action buttons", () => {
     );
     assert.match(agentNoRes, /data-bill-action="final-bill"/);
     assert.doesNotMatch(agentNoRes, /data-bill-action="final-bill-png"/);
+  });
+
+  it("hides each billing button when the role's permission is switched off", () => {
+    const unvalidated = { id: 51, status: "excel_ready", has_model_excel: true, total_si: 4, approved_si: 1, slot: "1PM" };
+    const validated = { ...unvalidated, approved_si: 4, is_validated: true, slot_result: null };
+    const noModel = { id: 52, status: "excel_ready", has_model_excel: false, total_si: 0, approved_si: 0 };
+    const all = {
+      model_upload: true,
+      validate: true,
+      slot_results: true,
+      final_bill: true,
+      validated_excel: true,
+    };
+
+    const mgrDefault = renderSessionBillingActionsHtml(validated, { role: "manager" });
+    assert.match(mgrDefault, /set-slot-result/);
+    assert.match(mgrDefault, /validated-excel/);
+
+    const noValidate = renderSessionBillingActionsHtml(unvalidated, {
+      role: "manager",
+      perms: { ...all, validate: false },
+    });
+    assert.doesNotMatch(noValidate, /data-bill-action="validate"/);
+    assert.match(noValidate, /data-bill-action="model-upload"/);
+
+    const noUpload = renderSessionBillingActionsHtml(noModel, { role: "manager", perms: { ...all, model_upload: false } });
+    assert.equal(noUpload, "", "Nothing to do on a session without Model Excel when upload is off");
+
+    const limited = renderSessionBillingActionsHtml(validated, {
+      role: "manager",
+      perms: { ...all, slot_results: false, validated_excel: false, final_bill: false },
+    });
+    assert.doesNotMatch(limited, /set-slot-result|validated-excel|data-bill-action="final-bill"/);
+    assert.match(limited, /data-bill-action="validate"/);
+
+    const nothing = renderSessionBillingActionsHtml(validated, { role: "manager", perms: {
+      model_upload: false, validate: false, slot_results: false, final_bill: false, validated_excel: false,
+    } });
+    assert.equal(nothing, "");
+  });
+
+  it("agent gets upload/validate/result/xlsm buttons only when an admin grants them", () => {
+    const unvalidated = { id: 60, status: "excel_ready", has_model_excel: true, total_si: 2, approved_si: 0, slot: "3PM" };
+    const validated = { ...unvalidated, approved_si: 2, is_validated: true };
+    const granted = renderSessionBillingActionsHtml(unvalidated, {
+      role: "agent",
+      perms: { model_upload: true, validate: true },
+    });
+    assert.match(granted, /data-bill-action="validate"/);
+    assert.match(granted, /data-bill-action="model-upload"/);
+
+    const resultOnly = renderSessionBillingActionsHtml(validated, {
+      role: "agent",
+      perms: { slot_results: true, validated_excel: true },
+    });
+    assert.match(resultOnly, /set-slot-result/);
+    assert.match(resultOnly, /validated-excel/);
+    assert.doesNotMatch(resultOnly, /model-upload|data-bill-action="validate"/);
+
+    const noFinal = renderSessionBillingActionsHtml({ ...validated, slot_result: "1234" }, {
+      role: "agent",
+      perms: { final_bill: false },
+    });
+    assert.doesNotMatch(noFinal, /final-bill/);
+
+    const legacyOff = renderSessionBillingActionsHtml({ id: 61, status: "excel_ready", has_bill: true }, {
+      role: "agent",
+      perms: { bill_view: false },
+    });
+    assert.doesNotMatch(legacyOff, /legacy-bill/);
+    const legacyOn = renderSessionBillingActionsHtml({ id: 61, status: "excel_ready", has_bill: true }, { role: "agent" });
+    assert.match(legacyOn, /legacy-bill-view/);
+  });
+
+  it("admin keeps every button even if a perms map says otherwise", () => {
+    const validated = { id: 70, status: "excel_ready", has_model_excel: true, total_si: 1, approved_si: 1, is_validated: true, slot: "8PM" };
+    const html = renderSessionBillingActionsHtml(validated, { role: "admin", perms: { validate: false, final_bill: false } });
+    assert.match(html, /data-bill-action="validate"/);
+    assert.match(html, /data-bill-action="final-bill"/);
+    assert.match(html, /set-slot-result/);
+  });
+
+  it("shows an SI accuracy badge (approved without edits) next to billing actions, never before any SI is reviewed", () => {
+    const base = { id: 80, status: "excel_ready", has_model_excel: true, total_si: 50, slot: "1PM" };
+    const done = renderSessionBillingActionsHtml({ ...base, approved_si: 50, edited_si: 4, is_validated: true }, { role: "admin" });
+    assert.match(done, /kl-accuracy-badge/);
+    assert.match(done, /92% correct/);
+    assert.match(done, /46\/50/);
+
+    const agentView = renderSessionBillingActionsHtml(
+      { ...base, approved_si: 50, edited_si: 0, is_validated: true, slot_result: "1234" },
+      { role: "agent" }
+    );
+    assert.match(agentView, /100% correct/);
+
+    const fresh = renderSessionBillingActionsHtml({ ...base, approved_si: 0, edited_si: 0 }, { role: "admin" });
+    assert.doesNotMatch(fresh, /kl-accuracy-badge/);
+    assert.equal(siAccuracyText({ approved_si: 3, edited_si: 1 }), "66.7% correct (2/3)");
+    assert.equal(siAccuracyText({ approved_si: 0 }), "");
   });
 
   it("computes Asia/Kolkata YYYY-MM-DD accurately across IST midnight boundary", () => {

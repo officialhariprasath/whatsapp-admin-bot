@@ -1,3 +1,7 @@
+let agentPerms = {};
+let agentGroupCode = null;
+let agentBillUploadSessionId = null;
+
 function getAuthHeaders() {
   return {
     "Content-Type": "application/json",
@@ -74,6 +78,10 @@ function hideAppSplash() {
 }
 
 function switchTab(tabName, el) {
+  if (agentGroupCode) {
+    if (!confirmLeaveGroupRates()) return;
+    closeAgentGroupPage();
+  }
   document.querySelectorAll(".tab").forEach((t) => t.classList.remove("active"));
   document.querySelectorAll(".sidebar nav a").forEach((a) => a.classList.remove("active"));
   document.getElementById("tab-" + tabName).classList.add("active");
@@ -113,8 +121,97 @@ async function ensureAgent() {
     window.location.href = "/";
     return false;
   }
+  applyAgentPermissions(me);
   document.getElementById("agentWho").textContent = me.username || me.phone || "Agent";
   return true;
+}
+
+function applyAgentPermissions(me) {
+  agentPerms = me.permissions || {};
+  if (typeof setBillingPermissions === "function") setBillingPermissions("agent", agentPerms);
+}
+
+async function refreshAgentPermissions() {
+  const res = await api("/api/me");
+  if (!res || !res.ok) return;
+  applyAgentPermissions(await res.json());
+}
+
+/** Billing buttons plus the extra actions an admin granted to agents (Bot Excel, manual bill upload). */
+function agentSessionActionsHtml(s, dateStr = getTodayIndiaIso()) {
+  const sid = s.id ?? s.session_id;
+  const parts = [];
+  if (sid && agentPerms.excel_download && s.status === "excel_ready" && (s.has_excel || s.excel_path)) {
+    parts.push(
+      `<button type="button" class="btn btn-success btn-sm" onclick="downloadAgentExcel(${Number(sid)})" title="Download Bot Excel"><i class="fa-solid fa-download"></i> Bot Excel</button>`
+    );
+  }
+  if (typeof renderSessionBillingActionsHtml === "function") {
+    parts.push(renderSessionBillingActionsHtml(s, { role: "agent", dateStr, perms: agentPerms }));
+  }
+  const isActive = ["started", "receiving", "idle"].includes(s.status);
+  if (sid && agentPerms.bill_upload && !isActive) {
+    const hasBill = Boolean(s.has_bill || s.bill_image_path);
+    parts.push(
+      `<button type="button" class="btn btn-secondary btn-sm" onclick="triggerAgentBillUpload(${Number(sid)})"><i class="fa-solid fa-upload"></i> ${hasBill ? "Replace" : "Upload"} bill image</button>`
+    );
+    if (hasBill) {
+      parts.push(
+        `<button type="button" class="btn btn-danger btn-sm" onclick="removeAgentBill(${Number(sid)})"><i class="fa-solid fa-trash"></i> Remove bill</button>`
+      );
+    }
+  }
+  return parts.filter(Boolean).join("");
+}
+
+function downloadAgentExcel(sessionId) {
+  const token = localStorage.getItem("authToken") || "";
+  window.open(`/api/download/${sessionId}?token=${encodeURIComponent(token)}`, "_blank");
+}
+
+function triggerAgentBillUpload(sessionId) {
+  agentBillUploadSessionId = sessionId;
+  let input = document.getElementById("agentBillUploadInput");
+  if (!input) {
+    input = document.createElement("input");
+    input.type = "file";
+    input.id = "agentBillUploadInput";
+    input.accept = "image/jpeg,image/png,image/gif,image/webp";
+    input.hidden = true;
+    input.addEventListener("change", uploadAgentBill);
+    document.body.appendChild(input);
+  }
+  input.value = "";
+  input.click();
+}
+
+async function uploadAgentBill(e) {
+  const file = e.target.files?.[0];
+  const sessionId = agentBillUploadSessionId;
+  agentBillUploadSessionId = null;
+  if (!file || !sessionId) return;
+  const fd = new FormData();
+  fd.append("bill", file);
+  const res = await fetch(`/api/sessions/${sessionId}/bill`, {
+    method: "POST",
+    headers: { "x-auth-token": localStorage.getItem("authToken") || "" },
+    body: fd,
+  });
+  if (res.status === 401) return logout();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) return showToast(data.error || "Upload failed", "error");
+  showToast("Bill image uploaded");
+  refreshVisibleView();
+}
+
+async function removeAgentBill(sessionId) {
+  if (!confirm("Remove this bill image?")) return;
+  const res = await fetch(`/api/sessions/${sessionId}/bill`, { method: "DELETE", headers: getAuthHeaders() });
+  if (res.status === 401) return logout();
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) return showToast(data.error || "Failed to remove bill", "error");
+  showToast("Bill removed");
+  refreshVisibleView();
 }
 
 async function loadDashboard() {
@@ -142,18 +239,11 @@ async function loadDashboard() {
                 (o) =>
                   `<div class="agent-other-session">${escapeHtml(o.slot || "—")} · ${escapeHtml(
                     o.status || "idle"
-                  )} · ${escapeHtml(o.message_count || 0)} msgs ${
-                    typeof renderSessionBillingActionsHtml === "function"
-                      ? renderSessionBillingActionsHtml(o, { role: "agent" })
-                      : ""
-                  }</div>`
+                  )} · ${escapeHtml(o.message_count || 0)} msgs ${agentSessionActionsHtml(o)}</div>`
               )
               .join("")}</details>`
           : "";
-      const billActions =
-        typeof renderSessionBillingActionsHtml === "function"
-          ? renderSessionBillingActionsHtml(r, { role: "agent" })
-          : "";
+      const billActions = agentSessionActionsHtml(r);
       return `<tr>
         <td>${escapeHtml(r.group_code)}${extra}</td>
         <td>${escapeHtml(r.status || "idle")}</td>
@@ -191,7 +281,9 @@ async function loadGroups() {
     const statsRes = await api(`/api/dashboard/groups/${encodeURIComponent(g.code)}/stats`);
     const stats = statsRes && statsRes.ok ? await statsRes.json() : {};
     html.push(`<tr>
-      <td>${escapeHtml(g.code)}</td>
+      <td>${agentPerms.edit_group_rates
+        ? `<button type="button" class="btn btn-link" data-agt-open="${escapeHtml(g.code)}" data-times="${escapeHtml((g.times || []).join(", "))}"><strong>${escapeHtml(g.code)}</strong></button>`
+        : escapeHtml(g.code)}</td>
       <td>${escapeHtml((g.times || []).join(", ") || "—")}</td>
       <td>${escapeHtml(stats.totalSessions ?? 0)}</td>
       <td>${escapeHtml(stats.totalMessages ?? 0)}</td>
@@ -202,10 +294,48 @@ async function loadGroups() {
   if (!tbody._agtStatsDelegated) {
     tbody._agtStatsDelegated = true;
     tbody.addEventListener("click", (e) => {
+      const r = e.target.closest("[data-agt-open]");
+      if (r) return openAgentGroupPage(r.getAttribute("data-agt-open") || "", r.getAttribute("data-times") || "");
       const b = e.target.closest("[data-agt-stats]");
       if (b) openGroupStats(b.getAttribute("data-agt-stats") || "");
     });
   }
+}
+
+function openAgentGroupPage(code, times) {
+  closeAgentGroupPage();
+  agentGroupCode = code;
+  const page = document.createElement("div");
+  page.id = "page-agent-group";
+  page.className = "app-subpage";
+  page.innerHTML = `
+    <div class="card"><div class="card-header"><h3><i class="fa-solid fa-sliders"></i> Rates &amp; prizes</h3></div>
+      <div class="card-body"><p class="agents-settings-help">Values you don't change here follow the organisation default. Bills already generated keep their old values.</p>
+      <div id="groupPageRatesBody"></div></div></div>`;
+  const back = document.createElement("button");
+  back.type = "button";
+  back.className = "icon-btn";
+  back.id = "agentGroupBack";
+  back.title = "Back to groups";
+  back.setAttribute("aria-label", "Back to groups");
+  back.innerHTML = '<i class="fa-solid fa-arrow-left" aria-hidden="true"></i>';
+  back.onclick = () => { if (confirmLeaveGroupRates()) closeAgentGroupPage(); };
+  document.getElementById("pageTitle").parentElement.before(back);
+  document.querySelector("main.main").appendChild(page);
+  document.body.classList.add("rates-page-open");
+  document.getElementById("pageTitle").textContent = code;
+  document.getElementById("pageGreeting").textContent = `Time slots: ${times || "—"}`;
+  mountGroupRates(page.querySelector("#groupPageRatesBody"), code);
+}
+
+function closeAgentGroupPage() {
+  if (!agentGroupCode) return;
+  agentGroupCode = null;
+  unmountGroupRates();
+  document.getElementById("page-agent-group")?.remove();
+  document.getElementById("agentGroupBack")?.remove();
+  document.body.classList.remove("rates-page-open");
+  setPageChrome("groups");
 }
 
 async function loadGroupStats() {
@@ -259,10 +389,7 @@ async function loadSessions() {
   }
   tbody.innerHTML = rows
     .map((s) => {
-      const billBtns =
-        typeof renderSessionBillingActionsHtml === "function"
-          ? renderSessionBillingActionsHtml(s, { role: "agent" })
-          : "";
+      const billBtns = agentSessionActionsHtml(s, date);
       const fallback =
         s.status === "excel_ready" || s.excel_path
           ? `<span class="badge badge-excel_ready">Excel ready</span>`
@@ -325,6 +452,8 @@ function isTabActive(name) {
 
 /** Live update: reload only what is on screen right now. */
 async function refreshVisibleView() {
+  await refreshAgentPermissions();
+  if (agentGroupCode && !agentPerms.edit_group_rates) closeAgentGroupPage();
   const jobs = [];
   if (isTabActive("dashboard")) jobs.push(loadDashboard());
   if (isTabActive("groups")) jobs.push(loadGroups());

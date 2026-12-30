@@ -964,6 +964,15 @@ async function buildValidatedWorkbook(sourceBuffer, { groupCode = "", resultRaw 
 /**
  * Aggregates per-session KL reports for Admin Overall KL Report view & .xlsx export.
  */
+/** OCR accuracy: an approved SI that was never edited counts as correct. `percent` is null until something is reviewed. */
+function siAccuracy({ approvedSi, editedSi } = {}) {
+  const reviewed = Math.max(0, Number(approvedSi) || 0);
+  const edited = Math.min(reviewed, Math.max(0, Number(editedSi) || 0));
+  const correct = reviewed - edited;
+  const percent = reviewed > 0 ? Math.round((correct / reviewed) * 1000) / 10 : null;
+  return { reviewed, edited, correct, percent };
+}
+
 function aggregateKlReports(sessionReports = []) {
   const byTicketMap = new Map(
     TICKET_KEYS.map((t) => [t, { ticket: t, rate: DEFAULT_RATE_CONFIG.rates[t], qty: 0, tRate: 0, prize: 0, balance: 0 }])
@@ -976,8 +985,13 @@ function aggregateKlReports(sessionReports = []) {
   let totalPrize = 0;
   let totalBalance = 0;
   let validatedSessions = 0;
+  let reviewedSi = 0;
+  let editedSiTotal = 0;
 
   for (const item of sessionReports) {
+    const acc = siAccuracy(item);
+    reviewedSi += acc.reviewed;
+    editedSiTotal += acc.edited;
     const rep = item.report || calculateKlReport([], "");
     const sub = rep.subTotal || { qty: 0, tRate: 0, prize: 0, balance: 0 };
     const isVal = item.status === "validated";
@@ -1042,6 +1056,8 @@ function aggregateKlReports(sessionReports = []) {
       totalSi: Number(item.totalSi) || 0,
       approvedSi: Number(item.approvedSi) || 0,
       editedSi: Number(item.editedSi) || 0,
+      correctSi: acc.correct,
+      accuracyPct: acc.percent,
       status: item.status || "pending",
       hasResult: Boolean(rep.hasResult),
       qty: isVal ? sub.qty : 0,
@@ -1052,11 +1068,16 @@ function aggregateKlReports(sessionReports = []) {
   }
 
   const byTicketClean = Array.from(byTicketMap.values()).map(({ _seenRate, ...rest }) => rest);
+  const overallAcc = siAccuracy({ approvedSi: reviewedSi, editedSi: editedSiTotal });
 
   return {
     overall: {
       totalSessions: sessionReports.length,
       validatedSessions,
+      reviewedSi: overallAcc.reviewed,
+      correctSi: overallAcc.correct,
+      editedSi: overallAcc.edited,
+      accuracyPct: overallAcc.percent,
       qty: totalQty,
       tRate: totalTRate,
       prize: totalPrize,
@@ -1072,7 +1093,7 @@ function buildKlSummaryWorkbook(summary) {
   const wb = XLSX.utils.book_new();
 
   const groupRows = [
-    ["Date", "Slot", "Group Code", "Group Name", "Result", "Status", "Approved SI", "Total SI", "Edited SI", "Qty", "T.Rate", "Prize", "Balance"],
+    ["Date", "Slot", "Group Code", "Group Name", "Result", "Status", "Approved SI", "Total SI", "Edited SI", "Correct SI", "Accuracy %", "Qty", "T.Rate", "Prize", "Balance"],
     ...(summary?.bySession || []).map((s) => [
       s.date,
       s.slot,
@@ -1083,6 +1104,8 @@ function buildKlSummaryWorkbook(summary) {
       s.approvedSi,
       s.totalSi,
       s.editedSi,
+      s.correctSi ?? "",
+      s.accuracyPct ?? "",
       s.qty,
       s.tRate,
       s.prize,
@@ -1095,9 +1118,11 @@ function buildKlSummaryWorkbook(summary) {
       "",
       "",
       "",
+      summary?.overall?.reviewedSi ?? "",
       "",
-      "",
-      "",
+      summary?.overall?.editedSi ?? "",
+      summary?.overall?.correctSi ?? "",
+      summary?.overall?.accuracyPct ?? "",
       summary?.overall?.qty || 0,
       summary?.overall?.tRate || 0,
       summary?.overall?.prize || 0,
@@ -1163,5 +1188,6 @@ module.exports = {
   calculateKlReport,
   buildValidatedWorkbook,
   aggregateKlReports,
+  siAccuracy,
   buildKlSummaryWorkbook,
 };

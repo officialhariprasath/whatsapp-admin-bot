@@ -37,7 +37,7 @@
         <a href="#" data-tab="settings" onclick="switchTab('settings', this); closeSidebar();"><i class="fa-solid fa-gear"></i> Settings</a>
       </nav>
       <div class="sidebar-footer">
-        <button class="btn btn-danger btn-sm" onclick="logout()"><i class="fa-solid fa-right-from-bracket"></i> Logout</button>
+        <button class="btn btn-danger btn-sm" onclick="if (settleGroupMembers()) logout()"><i class="fa-solid fa-right-from-bracket"></i> Logout</button>
         <small id="managerWho"></small>
       </div>
     </aside>
@@ -48,12 +48,25 @@
           <button type="button" class="mobile-menu-btn" onclick="toggleSidebar()" aria-label="Open menu">
             <i class="fa-solid fa-bars"></i>
           </button>
-          <div>
+          <button type="button" class="icon-btn group-only" onclick="closeGroupSlotsPage()" aria-label="Back to groups" title="Back to groups"><i class="fa-solid fa-arrow-left" aria-hidden="true"></i></button>
+          <div class="group-only group-topbar-title">
+            <h2 id="groupSlotPageTitle">Group</h2>
+            <span class="page-greeting" id="groupPageSummary" aria-live="polite"></span>
+          </div>
+          <div class="group-hide">
             <h2 id="pageTitle">Dashboard</h2>
             <span class="page-greeting" id="pageGreeting">Review Excel and upload bills</span>
           </div>
         </div>
         <div class="topbar-actions">
+          <div class="group-only group-date" id="groupDateNav" role="group" aria-label="Choose day">
+            <button type="button" class="group-date-today" data-day-step="0" onclick="stepGroupDate(0)" hidden>Today</button>
+            <div class="group-date-box">
+              <button type="button" data-day-step="-1" onclick="stepGroupDate(-1)" aria-label="Previous day" title="Previous day"><i class="fa-solid fa-chevron-left" aria-hidden="true"></i></button>
+              <input type="date" id="groupSlotPageDate" aria-label="Date" required onchange="reloadGroupSlotsPage()">
+              <button type="button" data-day-step="1" onclick="stepGroupDate(1)" aria-label="Next day" title="Next day"><i class="fa-solid fa-chevron-right" aria-hidden="true"></i></button>
+            </div>
+          </div>
           <button type="button" class="icon-btn" data-theme-toggle aria-label="Toggle theme" title="Theme">
             <i class="fa-solid fa-moon"></i>
           </button>
@@ -65,23 +78,27 @@
       </header>
 
       <div id="page-group-slots" class="app-subpage" hidden>
-        <div class="card group-slots-intro">
-          <div class="group-slots-toolbar-inner">
-            <button type="button" class="btn btn-secondary btn-sm" onclick="closeGroupSlotsPage()">
-              <i class="fa-solid fa-arrow-left"></i> Back
-            </button>
-            <div class="group-slots-heading">
-              <h3 id="groupSlotPageTitle">Group · time slots</h3>
-              <label class="group-slot-date-label">
-                <span>Date</span>
-                <input type="date" id="groupSlotPageDate" onchange="reloadGroupSlotsPage()">
-              </label>
+        <div class="group-page-bar">
+          <nav class="group-page-tabs" id="groupPageTabs" aria-label="Group sections">
+            <button type="button" class="group-page-tab active" data-group-view="slots" aria-pressed="true" onclick="switchGroupView('slots')"><i class="fa-solid fa-clock" aria-hidden="true"></i> Time slots</button>
+            <button type="button" class="group-page-tab" data-group-view="rates" aria-pressed="false" onclick="switchGroupView('rates')"><i class="fa-solid fa-sliders" aria-hidden="true"></i> Rates &amp; prizes</button>
+            <button type="button" class="group-page-tab" data-group-view="members" aria-pressed="false" onclick="switchGroupView('members')"><i class="fa-solid fa-user-group" aria-hidden="true"></i> Agents</button>
+          </nav>
+          <div class="group-page-actions" id="groupPageActions"></div>
+        </div>
+        <div id="groupPageSlots">
+          <div id="groupSlotsResultsBar"></div>
+          <div id="groupSlotCards" class="slot-card-grid"></div>
+        </div>
+        <section id="groupPageMembers" aria-label="Agents" hidden></section>
+        <section id="groupPageRates" aria-label="Rates and prizes" hidden>
+          <div class="card">
+            <div class="card-body">
+              <p class="agents-settings-help">Values you don't change here follow the organisation default. Bills already generated keep their old values.</p>
+              <div id="groupPageRatesBody"></div>
             </div>
           </div>
-          <p class="group-slots-sub">Download Bot Excel, upload Kaggle Model Excel, validate SIs in-app, and generate Final Bills.</p>
-        </div>
-        <div id="groupSlotsResultsBar"></div>
-        <div id="groupSlotCards" class="slot-card-grid"></div>
+        </section>
       </div>
 
       <div id="mainTabsBundle">
@@ -129,9 +146,36 @@
 
       <section id="tab-groups" class="tab">
         <div class="page-toolbar">
-          <p class="page-toolbar-hint">Open a group to review Excel and upload bills.</p>
+          <div class="search-box">
+            <i class="fa-solid fa-search"></i>
+            <input type="text" id="managerGroupSearch" placeholder="Search your groups..." oninput="renderManagerGroups()" aria-label="Search your groups">
+          </div>
+          <p class="page-toolbar-hint">Only groups assigned to you are shown.</p>
         </div>
-        <div id="managerGroupsCards" class="entity-card-grid">
+        <div class="groups-desktop">
+          <div class="card">
+            <div class="card-header">
+              <h3><i class="fa-solid fa-users"></i> My Groups <span class="chip" id="managerGroupsCount">0</span></h3>
+            </div>
+            <div class="table-responsive">
+              <table class="data-table">
+                <thead>
+                  <tr>
+                    <th>Code</th>
+                    <th>Time Slots</th>
+                    <th>Agents</th>
+                    <th>Today</th>
+                    <th>Actions</th>
+                  </tr>
+                </thead>
+                <tbody id="managerGroupsTable">
+                  <tr><td colspan="5" class="empty">Loading...</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+        <div id="managerGroupsCards" class="entity-card-grid groups-mobile">
           <p class="empty">Loading…</p>
         </div>
       </section>
@@ -217,7 +261,7 @@
         </div>
         <div class="form-group">
           <label>Assign agents</label>
-          <div id="editGroupAgentCheckboxes" class="checkbox-group wrap"></div>
+          <div id="editGroupAgentCheckboxes"></div>
         </div>
       </div>
       <div class="modal-footer">
@@ -247,6 +291,8 @@
   <script src="/slot-progress.js"></script>
   <script src="/final-bill.js"></script>
   <script src="/validation-modal.js"></script>
+  <script src="/assign-ui.js"></script>
+  <script src="/rates-ui.js"></script>
   <script src="/manager.js"></script>
 </body>
 </html>

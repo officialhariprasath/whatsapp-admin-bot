@@ -3,6 +3,8 @@ require("dotenv").config();
 const { canonicalPhone, normalizePhoneDigits } = require("./phone");
 const { hashPassword, isBcryptHash } = require("./auth");
 const { DEFAULT_RATE_CONFIG } = require("./kl-engine");
+const { resolveRolePermissions, resolveCustomRolePermissions } = require("./permissions");
+const rateCfg = require("./rate-config");
 
 function phoneMatchKey(phone) {
   const canonical = canonicalPhone(phone);
@@ -492,6 +494,37 @@ async function initBillingTables(conn) {
      )`,
     [JSON.stringify(DEFAULT_RATE_CONFIG.rates), JSON.stringify(DEFAULT_RATE_CONFIG.prizes)]
   );
+
+  await conn.query(`ALTER TABLE rate_configs ADD COLUMN IF NOT EXISTS is_partial BOOLEAN NOT NULL DEFAULT FALSE`);
+  await conn.query(`
+    CREATE TABLE IF NOT EXISTS session_rate_snapshots (
+      session_id INT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+      rates JSONB NOT NULL,
+      prizes JSONB NOT NULL,
+      frozen_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await conn.query(`
+    CREATE TABLE IF NOT EXISTS custom_roles (
+      id SERIAL PRIMARY KEY,
+      org_id INT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+      name VARCHAR(80) NOT NULL,
+      permissions JSONB NOT NULL DEFAULT '{}'::jsonb,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+  await conn.query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_custom_roles_org_name ON custom_roles (org_id, LOWER(name))`);
+  // NO ACTION: a role in use cannot be deleted, but deleting the whole organisation still cascades.
+  await conn.query(`ALTER TABLE managers ADD COLUMN IF NOT EXISTS custom_role_id INT DEFAULT NULL REFERENCES custom_roles(id)`);
+
+  const { rows: orgs } = await conn.query("SELECT id FROM organizations ORDER BY id");
+  for (const { id } of orgs) {
+    await withBillingLock(id, async (tx) => {
+      await migrateLegacyOverridesTx(tx, id);
+      await freezeMissingTx(tx, id);
+    });
+  }
 }
 
 const DEFAULT_ORG_ID = 1;
@@ -525,6 +558,10 @@ async function initTenancy(conn) {
       created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
     )
   `);
+
+  await conn.query(
+    "ALTER TABLE organizations ADD COLUMN IF NOT EXISTS role_permissions JSONB NOT NULL DEFAULT '{}'::jsonb"
+  );
 
   const { rows: legacyEdit } = await conn.query(
     "SELECT value FROM settings WHERE key = 'managers_can_edit_groups'"
@@ -623,6 +660,16 @@ async function initTenancy(conn) {
       super_admin_id INT NOT NULL REFERENCES super_admins(id) ON DELETE CASCADE,
       expires_at TIMESTAMPTZ NOT NULL,
       created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+    )
+  `);
+
+  // Kept out of `organizations` so `SELECT o.*` queries can never expose the secret.
+  await conn.query(`
+    CREATE TABLE IF NOT EXISTS org_integrations (
+      org_id INT PRIMARY KEY REFERENCES organizations(id) ON DELETE CASCADE,
+      parseflow_api_key TEXT,
+      parseflow_connected_at TIMESTAMPTZ,
+      updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
     )
   `);
 
@@ -843,12 +890,73 @@ async function addGroup(code, times, agentIds = [], managerIds = [], orgId = DEF
   await setGroupManagers(code, managerIds);
 }
 
-async function updateGroup(oldCode, newCode, times, agentIds, managerIds) {
-  await pool.query("UPDATE groups_table SET code = $1, times = $2::jsonb WHERE code = $3", [
+/** Runs a group mutation under the billing lock so freezing never sees a half-renamed group. */
+async function withGroupBillingLock(code, fn) {
+  const { rows } = await pool.query("SELECT org_id FROM groups_table WHERE code = $1", [code]);
+  return rows[0]?.org_id != null ? withBillingLock(rows[0].org_id, fn) : fn(pool);
+}
+
+const MEMBER_KINDS = {
+  agents: { link: "group_agents", col: "agent_id", one: "Agent" },
+  managers: { link: "group_managers", col: "manager_id", one: "Manager" },
+};
+const assignError = (status, message) => Object.assign(new Error(message), { status });
+
+/** Applies { agents?, managers? } add/remove lists to one group. `byManager` limits it to that manager's groups. */
+async function changeGroupMembersTx(conn, orgId, code, changes, byManager = null) {
+  const g = await conn.query("SELECT 1 FROM groups_table WHERE code = $1 AND org_id = $2 FOR KEY SHARE", [code, orgId]);
+  if (byManager != null) {
+    const ok = g.rows.length && (await conn.query("SELECT 1 FROM group_managers WHERE group_code = $1 AND manager_id = $2", [code, byManager])).rows.length;
+    if (!ok) throw assignError(403, "Forbidden");
+  } else if (!g.rows.length) throw assignError(404, "Group not found");
+  for (const [kind, { link, col, one }] of Object.entries(MEMBER_KINDS)) {
+    const { add = [], remove = [] } = changes[kind] || {};
+    if (add.length) {
+      const found = await conn.query(`SELECT id FROM ${kind} WHERE org_id = $1 AND id = ANY($2::int[]) FOR KEY SHARE`, [orgId, add]);
+      if (found.rows.length !== add.length) throw assignError(404, `${one} not found. Refresh and try again.`);
+      await conn.query(`INSERT INTO ${link} (group_code, ${col}) SELECT $1, unnest($2::int[]) ON CONFLICT DO NOTHING`, [code, add]);
+    }
+    if (remove.length) await conn.query(`DELETE FROM ${link} WHERE group_code = $1 AND ${col} = ANY($2::int[])`, [code, remove]);
+  }
+  const { rows } = await conn.query(`SELECT ${GROUP_IDS_SELECT} FROM groups_table g WHERE g.code = $1`, [code]);
+  return { agent_ids: parseAgentIds(rows[0]), manager_ids: parseManagerIds(rows[0]) };
+}
+const changeGroupMembers = (orgId, code, changes, byManager) =>
+  withBillingLock(orgId, (conn) => changeGroupMembersTx(conn, orgId, code, changes, byManager));
+
+/** Adds and removes groups for one agent or manager. Returns the resulting group codes. */
+function changeMemberGroups(orgId, kind, id, { add = [], remove = [] }) {
+  const { link, col, one } = MEMBER_KINDS[kind];
+  return withBillingLock(orgId, async (conn) => {
+    const who = await conn.query(`SELECT 1 FROM ${kind} WHERE id = $1 AND org_id = $2 FOR KEY SHARE`, [id, orgId]);
+    if (!who.rows.length) throw assignError(404, `${one} not found`);
+    // Removals are checked too: a group renamed meanwhile would otherwise keep the assignment.
+    const codes = [...add, ...remove];
+    if (codes.length) {
+      const found = new Set((await conn.query("SELECT code FROM groups_table WHERE org_id = $1 AND code = ANY($2::text[]) FOR KEY SHARE", [orgId, codes])).rows.map((r) => r.code));
+      const missing = codes.find((c) => !found.has(c));
+      if (missing) throw assignError(404, `Group ${missing} not found. It may have been renamed or deleted. Reopen this and try again.`);
+    }
+    if (add.length) {
+      await conn.query(`INSERT INTO ${link} (group_code, ${col}) SELECT unnest($1::text[]), $2 ON CONFLICT DO NOTHING`, [add, id]);
+    }
+    if (remove.length) await conn.query(`DELETE FROM ${link} WHERE ${col} = $1 AND group_code = ANY($2::text[])`, [id, remove]);
+    return (await conn.query(`SELECT group_code FROM ${link} WHERE ${col} = $1 ORDER BY group_code`, [id])).rows.map((r) => r.group_code);
+  });
+}
+
+async function updateGroup(oldCode, newCode, times, agentIds, managerIds, members) {
+  const q = (c) => c.query("UPDATE groups_table SET code = $1, times = $2::jsonb WHERE code = $3", [
     newCode,
     JSON.stringify(times),
     oldCode,
   ]);
+  if (members) {
+    await withBillingLock(members.orgId, async (conn) => {
+      await changeGroupMembersTx(conn, members.orgId, oldCode, members.changes, members.byManager);
+      await q(conn);
+    });
+  } else await (oldCode !== newCode ? withGroupBillingLock(oldCode, q) : q(pool));
   if (oldCode !== newCode) {
     await pool.query("UPDATE sessions SET validated_excel_path = NULL WHERE group_code = $1", [newCode]);
   }
@@ -861,7 +969,7 @@ async function updateGroup(oldCode, newCode, times, agentIds, managerIds) {
 }
 
 async function deleteGroup(code) {
-  await pool.query("DELETE FROM groups_table WHERE code = $1", [code]);
+  await withGroupBillingLock(code, (c) => c.query("DELETE FROM groups_table WHERE code = $1", [code]));
 }
 
 // Sessions
@@ -1496,10 +1604,153 @@ async function managersCanEditGroups(orgId = DEFAULT_ORG_ID) {
 }
 
 async function setManagersCanEditGroups(orgId, enabled) {
-  await pool.query("UPDATE organizations SET managers_can_edit_groups = $1 WHERE id = $2", [
-    Boolean(enabled),
-    orgId,
-  ]);
+  await pool.query(
+    `UPDATE organizations
+     SET managers_can_edit_groups = $1,
+         role_permissions = jsonb_set(
+           COALESCE(role_permissions, '{}'::jsonb),
+           '{manager}',
+           COALESCE(role_permissions->'manager', '{}'::jsonb) || jsonb_build_object('edit_groups', $1::boolean)
+         )
+     WHERE id = $2`,
+    [Boolean(enabled), orgId]
+  );
+}
+
+async function getParseflowIntegration(orgId) {
+  const { rows } = await pool.query(
+    "SELECT parseflow_api_key, parseflow_connected_at FROM org_integrations WHERE org_id = $1",
+    [orgId]
+  );
+  const row = rows[0];
+  if (!row?.parseflow_api_key) return null;
+  return { apiKey: row.parseflow_api_key, connectedAt: row.parseflow_connected_at };
+}
+
+async function setParseflowApiKey(orgId, apiKey) {
+  await pool.query(
+    `INSERT INTO org_integrations (org_id, parseflow_api_key, parseflow_connected_at, updated_at)
+     VALUES ($1, $2, NOW(), NOW())
+     ON CONFLICT (org_id) DO UPDATE
+       SET parseflow_api_key = EXCLUDED.parseflow_api_key,
+           parseflow_connected_at = NOW(),
+           updated_at = NOW()`,
+    [orgId, apiKey]
+  );
+}
+
+async function clearParseflowApiKey(orgId) {
+  await pool.query(
+    `UPDATE org_integrations
+     SET parseflow_api_key = NULL, parseflow_connected_at = NULL, updated_at = NOW()
+     WHERE org_id = $1`,
+    [orgId]
+  );
+}
+
+async function getRolePermissions(orgId = DEFAULT_ORG_ID) {
+  const { rows } = await pool.query(
+    "SELECT role_permissions, managers_can_edit_groups FROM organizations WHERE id = $1",
+    [orgId]
+  );
+  return resolveRolePermissions(rows[0]?.role_permissions, Boolean(rows[0]?.managers_can_edit_groups));
+}
+
+/** Merges a validated `{ manager: {...}, agent: {...} }` patch atomically. */
+async function updateRolePermissions(orgId, patch) {
+  const managerPatch = patch.manager || {};
+  const agentPatch = patch.agent || {};
+  const editGroups = typeof managerPatch.edit_groups === "boolean" ? managerPatch.edit_groups : null;
+  await pool.query(
+    `UPDATE organizations
+     SET role_permissions = jsonb_build_object(
+           'manager', COALESCE(role_permissions->'manager', '{}'::jsonb) || $1::jsonb,
+           'agent', COALESCE(role_permissions->'agent', '{}'::jsonb) || $2::jsonb
+         ),
+         managers_can_edit_groups = COALESCE($3::boolean, managers_can_edit_groups)
+     WHERE id = $4`,
+    [JSON.stringify(managerPatch), JSON.stringify(agentPatch), editGroups, orgId]
+  );
+  return getRolePermissions(orgId);
+}
+
+// Custom roles (users of these roles sign in through the manager portal)
+const MAX_CUSTOM_ROLES = 20;
+const mapCustomRole = (r) =>
+  r && { id: r.id, name: r.name, permissions: resolveCustomRolePermissions(r.permissions), userCount: r.user_count || 0 };
+const CUSTOM_ROLE_SELECT = `SELECT r.*, (SELECT COUNT(*)::int FROM managers m WHERE m.custom_role_id = r.id) AS user_count FROM custom_roles r`;
+
+function httpError(status, message) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+function roleWriteError(err) {
+  return err.code === "23505" ? httpError(409, "A role with that name already exists") : err;
+}
+
+async function listCustomRoles(orgId) {
+  const { rows } = await pool.query(`${CUSTOM_ROLE_SELECT} WHERE r.org_id = $1 ORDER BY r.id`, [orgId]);
+  return rows.map(mapCustomRole);
+}
+
+async function getCustomRole(orgId, id) {
+  const { rows } = await pool.query(`${CUSTOM_ROLE_SELECT} WHERE r.org_id = $1 AND r.id = $2`, [orgId, id]);
+  return mapCustomRole(rows[0]) || null;
+}
+
+async function createCustomRole(orgId, name, patch = {}) {
+  const conn = await pool.connect();
+  try {
+    await conn.query("BEGIN");
+    const { rows: org } = await conn.query(
+      "SELECT role_permissions, managers_can_edit_groups FROM organizations WHERE id = $1 FOR UPDATE", [orgId]);
+    const { rows: c } = await conn.query("SELECT COUNT(*)::int AS n FROM custom_roles WHERE org_id = $1", [orgId]);
+    if (c[0].n >= MAX_CUSTOM_ROLES) throw httpError(400, `You can create at most ${MAX_CUSTOM_ROLES} custom roles`);
+    const base = resolveRolePermissions(org[0]?.role_permissions, Boolean(org[0]?.managers_can_edit_groups)).manager;
+    const { rows } = await conn.query(
+      "INSERT INTO custom_roles (org_id, name, permissions) VALUES ($1, $2, $3::jsonb) RETURNING *",
+      [orgId, name, JSON.stringify({ ...base, ...patch })]);
+    await conn.query("COMMIT");
+    return mapCustomRole(rows[0]);
+  } catch (err) {
+    await conn.query("ROLLBACK");
+    throw roleWriteError(err);
+  } finally {
+    conn.release();
+  }
+}
+
+async function updateCustomRole(orgId, id, { name = null, patch = {} }) {
+  try {
+    const { rowCount } = await pool.query(
+      `UPDATE custom_roles SET name = COALESCE($3, name), permissions = permissions || $4::jsonb, updated_at = NOW()
+       WHERE org_id = $1 AND id = $2`, [orgId, id, name, JSON.stringify(patch)]);
+    return rowCount ? getCustomRole(orgId, id) : null;
+  } catch (err) {
+    throw roleWriteError(err);
+  }
+}
+
+async function deleteCustomRole(orgId, id) {
+  try {
+    const { rowCount } = await pool.query("DELETE FROM custom_roles WHERE org_id = $1 AND id = $2", [orgId, id]);
+    return rowCount > 0;
+  } catch (err) {
+    if (err.code === "23503" || err.code === "23001") throw httpError(409, "This role is still assigned. Move its users to another role first.");
+    throw err;
+  }
+}
+
+async function setManagerRole(orgId, managerId, roleId) {
+  try {
+    const { rowCount } = await pool.query(
+      "UPDATE managers SET custom_role_id = $3 WHERE org_id = $1 AND id = $2", [orgId, managerId, roleId]);
+    return rowCount ? getManagerById(managerId) : null;
+  } catch (err) {
+    if (err.code === "23503") throw httpError(404, "Role not found");
+    throw err;
+  }
 }
 
 // Agents
@@ -1594,23 +1845,23 @@ async function listManagers(orgId = null) {
   const where = orgId == null ? "" : "WHERE org_id = $1";
   if (orgId != null) params.push(orgId);
   const { rows } = await pool.query(
-    `SELECT id, phone, username, org_id, created_at FROM managers ${where} ORDER BY id ASC`,
+    `SELECT id, phone, username, org_id, created_at, custom_role_id FROM managers ${where} ORDER BY id ASC`,
     params
   );
   return rows;
 }
 
-async function createManager(phone, passwordHash, username, orgId = DEFAULT_ORG_ID) {
+async function createManager(phone, passwordHash, username, orgId = DEFAULT_ORG_ID, customRoleId = null) {
   const { rows } = await pool.query(
-    "INSERT INTO managers (phone, password_hash, username, org_id) VALUES ($1, $2, $3, $4) RETURNING id, phone, username, org_id, created_at",
-    [phone, passwordHash, username, orgId]
+    "INSERT INTO managers (phone, password_hash, username, org_id, custom_role_id) VALUES ($1, $2, $3, $4, $5) RETURNING id, phone, username, org_id, created_at, custom_role_id",
+    [phone, passwordHash, username, orgId, customRoleId]
   );
   return rows[0];
 }
 
 async function getManagerById(id) {
   const { rows } = await pool.query(
-    "SELECT id, phone, username, org_id, created_at FROM managers WHERE id = $1",
+    "SELECT id, phone, username, org_id, created_at, custom_role_id FROM managers WHERE id = $1",
     [id]
   );
   return rows[0] || null;
@@ -1644,7 +1895,10 @@ async function getManagerByPhoneDigits(phoneDigits) {
 async function getManagerBySessionToken(token) {
   if (!token) return null;
   const { rows } = await pool.query(
-    "SELECT id, phone, username, org_id, created_at FROM managers WHERE session_token = $1 LIMIT 1",
+    `SELECT m.id, m.phone, m.username, m.org_id, m.created_at, m.custom_role_id,
+      r.name AS custom_role_name, r.permissions AS custom_permissions
+     FROM managers m LEFT JOIN custom_roles r ON r.id = m.custom_role_id AND r.org_id = m.org_id
+     WHERE m.session_token = $1 LIMIT 1`,
     [token]
   );
   return rows[0] || null;
@@ -1693,7 +1947,7 @@ async function resetDatabase() {
   const conn = await pool.connect();
   try {
     await conn.query(
-      "TRUNCATE session_si_items, slot_results, messages, sessions, group_managers, group_agents, managers, agents, groups_table RESTART IDENTITY CASCADE"
+      "TRUNCATE session_si_items, slot_results, messages, sessions, group_managers, group_agents, managers, custom_roles, agents, groups_table RESTART IDENTITY CASCADE"
     );
   } finally {
     conn.release();
@@ -1716,6 +1970,7 @@ async function resetOrgData(orgId) {
   const conn = await pool.connect();
   try {
     await conn.query("BEGIN");
+    await lockBillingTx(conn, orgId);
     await conn.query("DELETE FROM slot_results WHERE org_id = $1", [orgId]);
     await conn.query("DELETE FROM rate_configs WHERE org_id = $1", [orgId]);
     await conn.query(
@@ -1726,9 +1981,11 @@ async function resetOrgData(orgId) {
     await conn.query("DELETE FROM groups_table WHERE org_id = $1", [orgId]);
     await conn.query("DELETE FROM agents WHERE org_id = $1", [orgId]);
     await conn.query("DELETE FROM managers WHERE org_id = $1", [orgId]);
-    await conn.query("UPDATE organizations SET managers_can_edit_groups = FALSE WHERE id = $1", [
-      orgId,
-    ]);
+    await conn.query("DELETE FROM custom_roles WHERE org_id = $1", [orgId]);
+    await conn.query(
+      "UPDATE organizations SET managers_can_edit_groups = FALSE, role_permissions = '{}'::jsonb WHERE id = $1",
+      [orgId]
+    );
     await conn.query("COMMIT");
   } catch (err) {
     await conn.query("ROLLBACK");
@@ -2119,7 +2376,86 @@ async function getSessionSiItem(sessionId, siNo) {
   return mapSiItem(rows[0]);
 }
 
-async function recomputeSessionSiCountsTx(conn, sessionId) {
+/** Serialises rate edits and bill generation per organisation. Always taken before any session row lock. */
+async function lockBillingTx(conn, orgId) {
+  await conn.query("SELECT pg_advisory_xact_lock(7311, $1::int)", [orgId]);
+}
+
+async function withBillingLock(orgId, fn) {
+  const conn = await pool.connect();
+  try {
+    await conn.query("BEGIN");
+    await lockBillingTx(conn, orgId);
+    const out = await fn(conn);
+    await conn.query("COMMIT");
+    return out;
+  } catch (err) {
+    await conn.query("ROLLBACK");
+    throw err;
+  } finally {
+    conn.release();
+  }
+}
+
+async function lockSessionBillingTx(conn, sessionId) {
+  const { rows } = await conn.query(
+    "SELECT g.org_id FROM sessions s JOIN groups_table g ON g.code = s.group_code WHERE s.id = $1", [sessionId]);
+  const orgId = rows[0]?.org_id ?? null;
+  if (orgId != null) await lockBillingTx(conn, orgId);
+  return orgId;
+}
+
+async function loadRateSet(conn, orgId) {
+  const { rows } = await conn.query(
+    "SELECT * FROM rate_configs WHERE org_id = $1 ORDER BY group_code NULLS FIRST, group_code ASC", [orgId]);
+  const defRow = rows.find((r) => r.group_code === null) || null;
+  const defaults = rateCfg.fullConfig(defRow);
+  const groups = new Map();
+  for (const r of rows) {
+    if (r.group_code === null) continue;
+    const overrides = r.is_partial
+      ? rateCfg.cleanOverrides(r)
+      : rateCfg.diffConfig(defaults, rateCfg.fullConfig(r));
+    groups.set(r.group_code, { row: r, overrides, effective: rateCfg.applyOverrides(defaults, overrides) });
+  }
+  return { defRow, defaults, groups };
+}
+
+async function migrateLegacyOverridesTx(conn, orgId) {
+  const set = await loadRateSet(conn, orgId);
+  for (const { row, overrides } of set.groups.values()) {
+    if (row.is_partial) continue;
+    if (!rateCfg.countOverrides(overrides)) await conn.query("DELETE FROM rate_configs WHERE id = $1", [row.id]);
+    else await conn.query("UPDATE rate_configs SET rates = $2::jsonb, prizes = $3::jsonb, is_partial = TRUE WHERE id = $1",
+      [row.id, JSON.stringify(overrides.rates), JSON.stringify(overrides.prizes)]);
+  }
+}
+
+/** Stores the current rates for every generated bill (all SIs approved + draw result) that has none yet. */
+async function freezeMissingTx(conn, orgId, { sessionId = null, date = null, slot = null } = {}) {
+  const { rows } = await conn.query(
+    `SELECT s.id, s.group_code FROM sessions s
+     JOIN groups_table g ON g.code = s.group_code
+     JOIN slot_results sr ON sr.org_id = g.org_id AND sr.result_date = s.session_date AND UPPER(sr.slot) = UPPER(s.slot)
+     WHERE g.org_id = $1
+       AND (s.model_excel_path IS NOT NULL OR s.model_uploaded_at IS NOT NULL)
+       AND (s.validated_at IS NOT NULL OR s.approved_si = s.total_si)
+       AND NOT EXISTS (SELECT 1 FROM session_rate_snapshots x WHERE x.session_id = s.id)
+       AND ($2::int IS NULL OR s.id = $2)
+       AND ($3::date IS NULL OR s.session_date = $3)
+       AND ($4::text IS NULL OR UPPER(s.slot) = $4)`,
+    [orgId, sessionId, date, slot]);
+  if (!rows.length) return;
+  const set = await loadRateSet(conn, orgId);
+  for (const r of rows) {
+    const cfg = set.groups.get(r.group_code)?.effective || set.defaults;
+    await conn.query(
+      `INSERT INTO session_rate_snapshots (session_id, rates, prizes) VALUES ($1, $2::jsonb, $3::jsonb)
+       ON CONFLICT (session_id) DO NOTHING`, [r.id, JSON.stringify(cfg.rates), JSON.stringify(cfg.prizes)]);
+  }
+}
+
+async function recomputeSessionSiCountsTx(conn, sessionId, orgId = null) {
   const { rows } = await conn.query(
     `SELECT
        COUNT(*)::int AS total_si,
@@ -2147,6 +2483,9 @@ async function recomputeSessionSiCountsTx(conn, sessionId) {
      RETURNING *`,
     [totalSi, approvedSi, editedSi, sessionId]
   );
+  // Approving or re-uploading regenerates the bill with the current rates.
+  await conn.query("DELETE FROM session_rate_snapshots WHERE session_id = $1", [sessionId]);
+  if (orgId != null) await freezeMissingTx(conn, orgId, { sessionId });
   return updated[0] || null;
 }
 
@@ -2163,6 +2502,7 @@ async function replaceSessionSiItems(
   const conn = await pool.connect();
   try {
     await conn.query("BEGIN");
+    const orgId = await lockSessionBillingTx(conn, sessionId);
     await conn.query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", [sessionId]);
 
     const preservedMap = new Map();
@@ -2232,7 +2572,7 @@ async function replaceSessionSiItems(
         [modelExcelPath, sessionId]
       );
     }
-    const updatedSession = await recomputeSessionSiCountsTx(conn, sessionId);
+    const updatedSession = await recomputeSessionSiCountsTx(conn, sessionId, orgId);
     await conn.query("COMMIT");
     return updatedSession;
   } catch (err) {
@@ -2243,16 +2583,29 @@ async function replaceSessionSiItems(
   }
 }
 
-async function approveSessionSiItem(sessionId, siNo, { approvedRows = [], wasEdited = false, approvedBy = null } = {}) {
+async function approveSessionSiItem(sessionId, siNo, { approvedRows = [], wasEdited = false, approvedBy = null, guardReprice = false } = {}) {
   const conn = await pool.connect();
   try {
     await conn.query("BEGIN");
+    const orgId = await lockSessionBillingTx(conn, sessionId);
     await conn.query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", [sessionId]);
+    if (guardReprice && orgId != null) {
+      const { rows: snap } = await conn.query(
+        "SELECT x.rates, x.prizes, s.group_code FROM session_rate_snapshots x JOIN sessions s ON s.id = x.session_id WHERE x.session_id = $1", [sessionId]);
+      if (snap[0]) {
+        const set = await loadRateSet(conn, orgId);
+        if (!rateCfg.sameConfig(snap[0], set.groups.get(snap[0].group_code)?.effective || set.defaults)) {
+          const err = httpError(409, "Approving will recalculate this bill with the current rates and prizes.");
+          err.reprice = true;
+          throw err;
+        }
+      }
+    }
     const { rows } = await conn.query(
       `UPDATE session_si_items
        SET approved_rows = $1::jsonb,
            is_approved = TRUE,
-           was_edited = (was_edited OR $2::boolean),
+           was_edited = $2::boolean,
            approved_by = $3,
            approved_at = NOW(),
            updated_at = NOW()
@@ -2264,7 +2617,7 @@ async function approveSessionSiItem(sessionId, siNo, { approvedRows = [], wasEdi
       await conn.query("ROLLBACK");
       return null;
     }
-    const session = await recomputeSessionSiCountsTx(conn, sessionId);
+    const session = await recomputeSessionSiCountsTx(conn, sessionId, orgId);
     await conn.query("COMMIT");
     return { item: mapSiItem(rows[0]), session };
   } catch (err) {
@@ -2288,6 +2641,7 @@ async function upsertSlotResult(orgId, resultDate, slot, result4d, updatedBy = n
   const conn = await pool.connect();
   try {
     await conn.query("BEGIN");
+    await lockBillingTx(conn, orgId);
     const { rows } = await conn.query(
       `INSERT INTO slot_results (org_id, result_date, slot, result_4d, updated_by, updated_at)
        VALUES ($1, $2::date, $3, $4, $5, NOW())
@@ -2309,6 +2663,7 @@ async function upsertSlotResult(orgId, resultDate, slot, result4d, updatedBy = n
          AND UPPER(s.slot) = $3`,
       [orgId, resultDate, cleanSlot]
     );
+    await freezeMissingTx(conn, orgId, { date: resultDate, slot: cleanSlot });
     await conn.query("COMMIT");
     return rows[0];
   } catch (err) {
@@ -2324,6 +2679,8 @@ async function deleteSlotResult(orgId, resultDate, slot) {
   const conn = await pool.connect();
   try {
     await conn.query("BEGIN");
+    await lockBillingTx(conn, orgId);
+    await freezeMissingTx(conn, orgId, { date: resultDate, slot: cleanSlot });
     await conn.query(
       "DELETE FROM slot_results WHERE org_id = $1 AND result_date = $2::date AND slot = $3",
       [orgId, resultDate, cleanSlot]
@@ -2370,113 +2727,149 @@ async function getSlotResultsForDate(orgId, resultDate) {
   return rows;
 }
 
+function groupRateView(set, groupCode) {
+  const g = set.groups.get(groupCode);
+  const overrides = g ? g.overrides : { rates: {}, prizes: {} };
+  return {
+    groupCode,
+    defaults: set.defaults,
+    overrides,
+    effective: g ? g.effective : set.defaults,
+    overrideCount: rateCfg.countOverrides(overrides),
+    updatedBy: g?.row.updated_by || null,
+    updatedAt: g?.row.updated_at || null,
+  };
+}
+
+async function getGroupRateView(orgId, groupCode) {
+  return groupRateView(await loadRateSet(pool, orgId), groupCode);
+}
+
 async function getEffectiveRateConfig(orgId, groupCode = null) {
-  if (groupCode) {
-    const { rows: gRows } = await pool.query(
-      "SELECT rates, prizes FROM rate_configs WHERE org_id = $1 AND group_code = $2 LIMIT 1",
-      [orgId, groupCode]
-    );
-    if (gRows[0]) {
-      return {
-        rates: typeof gRows[0].rates === "object" ? gRows[0].rates : JSON.parse(gRows[0].rates),
-        prizes: typeof gRows[0].prizes === "object" ? gRows[0].prizes : JSON.parse(gRows[0].prizes),
-        source: "group",
-      };
-    }
-  }
-  const { rows } = await pool.query(
-    "SELECT rates, prizes FROM rate_configs WHERE org_id = $1 AND group_code IS NULL LIMIT 1",
-    [orgId]
-  );
-  if (rows[0]) {
-    return {
-      rates: typeof rows[0].rates === "object" ? rows[0].rates : JSON.parse(rows[0].rates),
-      prizes: typeof rows[0].prizes === "object" ? rows[0].prizes : JSON.parse(rows[0].prizes),
-      source: "org",
-    };
-  }
-  return { rates: { ...DEFAULT_RATE_CONFIG.rates }, prizes: { ...DEFAULT_RATE_CONFIG.prizes }, source: "default" };
+  const set = await loadRateSet(pool, orgId);
+  const g = groupCode ? set.groups.get(groupCode) : null;
+  if (g) return { ...g.effective, source: "group" };
+  return { ...set.defaults, source: set.defRow ? "org" : "default" };
 }
 
+/** Rates a bill must use: its frozen snapshot when generated, otherwise the current ones. */
+async function getSessionRateConfig(session) {
+  const [current, snap] = await Promise.all([
+    getEffectiveRateConfig(session.org_id, session.group_code),
+    pool.query("SELECT rates, prizes FROM session_rate_snapshots WHERE session_id = $1", [session.id]),
+  ]);
+  const frozen = snap.rows[0] ? rateCfg.fullConfig(snap.rows[0]) : null;
+  const now = { rates: current.rates, prizes: current.prizes };
+  return { config: frozen || now, current: now, frozen: Boolean(frozen), outdated: Boolean(frozen) && !rateCfg.sameConfig(frozen, now) };
+}
+
+async function getRateSnapshotsBySessionIds(ids) {
+  const map = new Map();
+  if (!ids.length) return map;
+  const { rows } = await pool.query(
+    "SELECT session_id, rates, prizes FROM session_rate_snapshots WHERE session_id = ANY($1::int[])", [ids]);
+  for (const r of rows) map.set(Number(r.session_id), rateCfg.fullConfig(r));
+  return map;
+}
+
+/** Rows carry the full effective config; group rows also carry their overrides. */
 async function listRateConfigs(orgId) {
-  const { rows } = await pool.query(
-    `SELECT id, org_id, group_code, rates, prizes, updated_by, updated_at
-     FROM rate_configs WHERE org_id = $1 ORDER BY group_code NULLS FIRST, group_code ASC`,
-    [orgId]
-  );
-  return rows;
+  const set = await loadRateSet(pool, orgId);
+  const out = set.defRow ? [{ ...set.defRow, ...set.defaults }] : [];
+  for (const g of set.groups.values()) {
+    out.push({ ...g.row, ...g.effective, overrides: g.overrides, overrideCount: rateCfg.countOverrides(g.overrides) });
+  }
+  return out;
 }
 
-async function upsertRateConfig(orgId, groupCode, { rates, prizes }, updatedBy = null) {
-  const cleanGroup = groupCode ? String(groupCode).trim() : null;
-  const conn = await pool.connect();
-  try {
-    await conn.query("BEGIN");
-    let row;
-    if (cleanGroup === null) {
-      const { rows } = await conn.query(
-        `INSERT INTO rate_configs (org_id, group_code, rates, prizes, updated_by, updated_at)
-         VALUES ($1, NULL, $2::jsonb, $3::jsonb, $4, NOW())
-         ON CONFLICT (org_id) WHERE group_code IS NULL
-         DO UPDATE SET rates = EXCLUDED.rates, prizes = EXCLUDED.prizes,
-                       updated_by = EXCLUDED.updated_by, updated_at = NOW()
-         RETURNING *`,
-        [orgId, JSON.stringify(rates), JSON.stringify(prizes), updatedBy]
-      );
-      await conn.query(
-        `UPDATE sessions s SET validated_excel_path = NULL
-         FROM groups_table g WHERE g.code = s.group_code AND g.org_id = $1`,
-        [orgId]
-      );
-      row = rows[0];
-    } else {
-      const { rows } = await conn.query(
-        `INSERT INTO rate_configs (org_id, group_code, rates, prizes, updated_by, updated_at)
-         VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, NOW())
-         ON CONFLICT (org_id, group_code) WHERE group_code IS NOT NULL
-         DO UPDATE SET rates = EXCLUDED.rates, prizes = EXCLUDED.prizes,
-                       updated_by = EXCLUDED.updated_by, updated_at = NOW()
-         RETURNING *`,
-        [orgId, cleanGroup, JSON.stringify(rates), JSON.stringify(prizes), updatedBy]
-      );
-      await conn.query(
-        `UPDATE sessions s SET validated_excel_path = NULL
-         FROM groups_table g WHERE g.code = s.group_code AND g.org_id = $1 AND s.group_code = $2`,
-        [orgId, cleanGroup]
-      );
-      row = rows[0];
-    }
-    await conn.query("COMMIT");
-    return row;
-  } catch (err) {
-    await conn.query("ROLLBACK");
-    throw err;
-  } finally {
-    conn.release();
+async function clearUnfrozenExcelCacheTx(conn, orgId, groupCode = null) {
+  await conn.query(
+    `UPDATE sessions s SET validated_excel_path = NULL
+     FROM groups_table g
+     WHERE g.code = s.group_code AND g.org_id = $1 AND s.validated_excel_path IS NOT NULL
+       AND ($2::text IS NULL OR s.group_code = $2)
+       AND NOT EXISTS (SELECT 1 FROM session_rate_snapshots x WHERE x.session_id = s.id)`,
+    [orgId, groupCode]);
+}
+
+async function writeGroupOverridesTx(conn, orgId, groupCode, overrides, updatedBy) {
+  if (!rateCfg.countOverrides(overrides)) {
+    await conn.query("DELETE FROM rate_configs WHERE org_id = $1 AND group_code = $2", [orgId, groupCode]);
+    await clearUnfrozenExcelCacheTx(conn, orgId, groupCode);
+    return null;
   }
+  const { rows } = await conn.query(
+    `INSERT INTO rate_configs (org_id, group_code, rates, prizes, updated_by, updated_at, is_partial)
+     VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, NOW(), TRUE)
+     ON CONFLICT (org_id, group_code) WHERE group_code IS NOT NULL
+     DO UPDATE SET rates = EXCLUDED.rates, prizes = EXCLUDED.prizes, is_partial = TRUE,
+                   updated_by = EXCLUDED.updated_by, updated_at = NOW()
+     RETURNING *`,
+    [orgId, groupCode, JSON.stringify(overrides.rates), JSON.stringify(overrides.prizes), updatedBy]);
+  await clearUnfrozenExcelCacheTx(conn, orgId, groupCode);
+  return rows[0];
+}
+
+/** Atomically applies a patch to the default (groupCode null) or one group's overrides. */
+async function patchRateConfig(orgId, groupCode, patch, updatedBy = null) {
+  return withBillingLock(orgId, async (conn) => {
+    await freezeMissingTx(conn, orgId);
+    const set = await loadRateSet(conn, orgId);
+    if (groupCode) {
+      const { rows } = await conn.query("SELECT 1 FROM groups_table WHERE code = $1 AND org_id = $2", [groupCode, orgId]);
+      if (!rows.length) throw httpError(404, "Group not found in your organization");
+      const r = rateCfg.applyPatch(set.groups.get(groupCode)?.overrides || {}, patch, { allowClear: true });
+      if (r.error) throw httpError(400, r.error);
+      const effective = rateCfg.applyOverrides(set.defaults, r.config);
+      // Ranges saved before overlap checks existed must not block unrelated edits.
+      const bad = rateCfg.touchesRanges(patch) && rateCfg.validateRanges(effective);
+      if (bad) throw httpError(400, bad);
+      const row = await writeGroupOverridesTx(conn, orgId, groupCode, r.config, updatedBy);
+      return { row: { ...(row || { org_id: orgId, group_code: groupCode }), ...effective }, view: groupRateView(await loadRateSet(conn, orgId), groupCode) };
+    }
+    const r = rateCfg.applyPatch(set.defaults, patch);
+    if (r.error) throw httpError(400, r.error);
+    const checkRanges = rateCfg.touchesRanges(patch);
+    const bad = checkRanges && rateCfg.validateRanges(r.config);
+    if (bad) throw httpError(400, bad);
+    for (const [code, g] of checkRanges ? set.groups : []) {
+      const conflict = rateCfg.validateRanges(rateCfg.applyOverrides(r.config, g.overrides));
+      if (conflict && !rateCfg.validateRanges(g.effective)) {
+        throw httpError(400, `This change conflicts with the custom ranges of group ${code}: ${conflict}. Adjust that group first.`);
+      }
+    }
+    const { rows } = await conn.query(
+      `INSERT INTO rate_configs (org_id, group_code, rates, prizes, updated_by, updated_at)
+       VALUES ($1, NULL, $2::jsonb, $3::jsonb, $4, NOW())
+       ON CONFLICT (org_id) WHERE group_code IS NULL
+       DO UPDATE SET rates = EXCLUDED.rates, prizes = EXCLUDED.prizes,
+                     updated_by = EXCLUDED.updated_by, updated_at = NOW()
+       RETURNING *`,
+      [orgId, JSON.stringify(r.config.rates), JSON.stringify(r.config.prizes), updatedBy]);
+    await clearUnfrozenExcelCacheTx(conn, orgId);
+    return { row: rows[0] };
+  });
+}
+
+/** Replaces a config wholesale; for a group only the differences from the default are stored. */
+async function upsertRateConfig(orgId, groupCode, cfg, updatedBy = null) {
+  const full = rateCfg.fullConfig(cfg);
+  const cleanGroup = groupCode ? String(groupCode).trim() : null;
+  if (!cleanGroup) return (await patchRateConfig(orgId, null, full, updatedBy)).row;
+  return withBillingLock(orgId, async (conn) => {
+    await freezeMissingTx(conn, orgId);
+    const set = await loadRateSet(conn, orgId);
+    return writeGroupOverridesTx(conn, orgId, cleanGroup, rateCfg.diffConfig(set.defaults, full), updatedBy);
+  });
 }
 
 async function deleteGroupRateConfig(orgId, groupCode) {
   const cleanGroup = String(groupCode || "").trim();
-  const conn = await pool.connect();
-  try {
-    await conn.query("BEGIN");
-    await conn.query(
-      "DELETE FROM rate_configs WHERE org_id = $1 AND group_code = $2",
-      [orgId, cleanGroup]
-    );
-    await conn.query(
-      `UPDATE sessions s SET validated_excel_path = NULL
-       FROM groups_table g WHERE g.code = s.group_code AND g.org_id = $1 AND s.group_code = $2`,
-      [orgId, cleanGroup]
-    );
-    await conn.query("COMMIT");
-  } catch (err) {
-    await conn.query("ROLLBACK");
-    throw err;
-  } finally {
-    conn.release();
-  }
+  return withBillingLock(orgId, async (conn) => {
+    await freezeMissingTx(conn, orgId);
+    await writeGroupOverridesTx(conn, orgId, cleanGroup, {}, null);
+    return groupRateView(await loadRateSet(conn, orgId), cleanGroup);
+  });
 }
 
 async function getOrgSessionsInRange(orgId, { fromDate, toDate, groupCode = null, slot = null } = {}) {
@@ -2561,6 +2954,9 @@ module.exports = {
   pool,
   init,
   initTables,
+  getParseflowIntegration,
+  setParseflowApiKey,
+  clearParseflowApiKey,
   getGroups,
   getGroupsForAgent,
   getGroupsForManager,
@@ -2570,6 +2966,8 @@ module.exports = {
   updateGroup,
   deleteGroup,
   setGroupAgents,
+  changeGroupMembers,
+  changeMemberGroups,
   setGroupManagers,
   createSession,
   getActiveSession,
@@ -2639,6 +3037,8 @@ module.exports = {
   groupInOrg,
   filterIdsInOrg,
   setManagersCanEditGroups,
+  getRolePermissions,
+  updateRolePermissions,
   getOrgSessionFiles,
   resetOrgData,
   getOrganization,
@@ -2679,6 +3079,16 @@ module.exports = {
   getSlotResult,
   getSlotResultsForDate,
   getEffectiveRateConfig,
+  getGroupRateView,
+  getSessionRateConfig,
+  getRateSnapshotsBySessionIds,
+  patchRateConfig,
+  listCustomRoles,
+  getCustomRole,
+  createCustomRole,
+  updateCustomRole,
+  deleteCustomRole,
+  setManagerRole,
   listRateConfigs,
   upsertRateConfig,
   deleteGroupRateConfig,

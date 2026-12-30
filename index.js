@@ -6,7 +6,6 @@ const XLSX = require("xlsx");
 const fs = require("fs");
 const path = require("path");
 const cors = require("cors");
-const FormData = require("form-data");
 const JSZip = require("jszip");
 const { XMLParser, XMLBuilder } = require("fast-xml-parser");
 const crypto = require("crypto");
@@ -429,63 +428,6 @@ function requireSessionPermission(key) {
   };
 }
 
-async function uploadWhatsAppMediaForDocument(filePath, fileName) {
-  if (whatsappStubEnabled()) {
-    whatsappOutbox.push({ type: "media", filePath, fileName });
-    return "stub-media-id";
-  }
-  const form = new FormData();
-  form.append("messaging_product", "whatsapp");
-  form.append("file", fs.createReadStream(filePath), {
-    filename: fileName,
-    contentType: XLSM_MIME,
-  });
-  form.append("type", XLSM_MIME);
-
-  const { data } = await axios.post(
-    `https://graph.facebook.com/v23.0/${process.env.PHONE_NUMBER_ID}/media`,
-    form,
-    {
-      headers: {
-        Authorization: `Bearer ${process.env.WHATSAPP_TOKEN}`,
-        ...form.getHeaders(),
-      },
-      maxBodyLength: Infinity,
-      maxContentLength: Infinity,
-    }
-  );
-  if (!data.id) {
-    throw new Error(`WhatsApp media upload: ${JSON.stringify(data)}`);
-  }
-  return data.id;
-}
-
-async function sendWhatsAppDocumentMessage(to, mediaId, fileName, caption) {
-  if (whatsappStubEnabled()) {
-    whatsappOutbox.push({ to, type: "document", mediaId, fileName, caption });
-    return;
-  }
-  await axios.post(
-    `https://graph.facebook.com/v23.0/${process.env.PHONE_NUMBER_ID}/messages`,
-    {
-      messaging_product: "whatsapp",
-      to,
-      type: "document",
-      document: {
-        id: mediaId,
-        filename: fileName,
-        ...(caption ? { caption } : {}),
-      },
-    },
-    {
-      headers: {
-        Authorization: `Bearer ${process.env.WHATSAPP_TOKEN}`,
-        "Content-Type": "application/json",
-      },
-    }
-  );
-}
-
 function asArray(value) {
   if (!value) return [];
   return Array.isArray(value) ? value : [value];
@@ -792,11 +734,13 @@ async function handleWhatsappMessage(msg) {
     const text = String(msg.text?.body ?? "").trim();
     if (!text) return;
 
+    // Only the whole message counts, so "end 45 10" is still stored. The older slash forms keep working.
+    const command = /^\/?(start|end)$/i.exec(text)?.[1].toLowerCase();
     if (access.role === "denied") {
       await sendText(from, WHATSAPP_DENIED);
-    } else if (text.toLowerCase() === "/start") {
+    } else if (command === "start") {
       await sendGroupList(from);
-    } else if (text.toLowerCase() === "/end") {
+    } else if (command === "end") {
       await finishSession(from);
     } else {
       const session = await db.getAnyActiveSessionForOwner(from);
@@ -835,7 +779,7 @@ async function handleWhatsappMessage(msg) {
         const picked = userState[from]?.group || (await db.getWhatsappPick(from))?.group_code;
         const group = picked ? String(picked).toUpperCase() : "";
         if (!group) {
-          await sendText(from, "Please choose a group again with /start, then pick a time.");
+          await sendText(from, "Please send Start to choose a group again, then pick a time.");
           return;
         }
 
@@ -848,7 +792,7 @@ async function handleWhatsappMessage(msg) {
           if (ownActive) {
             await sendText(
               from,
-              `You already have an active session (${ownActive.group_code} - ${ownActive.slot}). Send /end first.`
+              `You already have an active session (${ownActive.group_code} - ${ownActive.slot}). Send End first.`
             );
           } else {
             const existing = await db.getSessionByKey(group, slot, today());
@@ -861,7 +805,7 @@ async function handleWhatsappMessage(msg) {
                 await db.clearWhatsappPick(from);
                 await sendText(
                   from,
-                  `✅ Session started for ${group} - ${slot}\nForward messages now.\nSend /end when finished.`
+                  `✅ Session started for ${group} - ${slot}\nForward messages now.\nSend End when finished.`
                 );
                 await notifyGroupOrg(group);
               } catch (err) {
@@ -870,7 +814,7 @@ async function handleWhatsappMessage(msg) {
                   await sendText(
                     from,
                     ownerConflict
-                      ? "You already have an active session. Send /end first."
+                      ? "You already have an active session. Send End first."
                       : `${group} for ${slot} is already active by another admin.`
                   );
                 } else {
@@ -990,12 +934,17 @@ async function finishSession(from) {
     await sendText(from, "❌ No active session.");
     return;
   }
+  // Queue first so the dashboard Excel is built even if the WhatsApp reply fails.
+  exportQueue.enqueue(ended.id);
   await notifyGroupOrg(ended.group_code);
   await sendText(
     from,
-    `⏳ Session ended for ${ended.group_code} - ${ended.slot}.\nPreparing your Excel (${ended.message_count} message(s))…`
+    `✅ Session completed\n\n` +
+      `Group: ${ended.group_code}\n` +
+      `Time slot: ${ended.slot}\n` +
+      `Messages received: ${ended.message_count}\n\n` +
+      `🎉 All done!\n🧾 Your results will be shared soon.`
   );
-  exportQueue.enqueue(ended.id);
 }
 
 // ---------------- EXCEL EXPORT QUEUE ----------------
@@ -1040,30 +989,11 @@ async function exportSession(sessionId) {
       exportQueue.enqueueLater(session.id, exportRetryDelayMs(result.export_attempts));
     } else {
       await notifyGroupOrg(session.group_code);
-      await sendText(
-        session.owner_phone,
-        `❌ Could not prepare the Excel for ${session.group_code} - ${session.slot} ` +
-          `after ${EXPORT_MAX_ATTEMPTS} tries. Your ${session.message_count} message(s) are saved ` +
-          `and visible on the web dashboard. Please tell your admin.`
-      ).catch(() => {});
     }
     return;
   }
 
   await notifyGroupOrg(session.group_code);
-  const caption = `✅ ${messages.length} message(s)`;
-  try {
-    const mediaId = await uploadWhatsAppMediaForDocument(filePath, fileName);
-    await sendWhatsAppDocumentMessage(session.owner_phone, mediaId, fileName, caption);
-  } catch (err) {
-    console.error("Excel document send:", err.response?.data || err.message || err);
-    await sendText(
-      session.owner_phone,
-      `✅ Excel saved: ${fileName}\nMessages: ${messages.length}\n` +
-        `Download: open your web dashboard → Sessions tab → Excel button.\n` +
-        `(If you expected the file here, check server logs — Meta media upload may need permissions.)`
-    ).catch(() => {});
-  }
 }
 
 const exportQueue = createSerialJobQueue(exportSession, {
@@ -1674,7 +1604,7 @@ app.post(
       if (["idle", "started", "receiving"].includes(String(session.status || ""))) {
         return res.status(409).json({
           code: "SESSION_ACTIVE",
-          error: "Session is still active. Send /end first before uploading Model Excel.",
+          error: "Session is still active. Send End on WhatsApp first before uploading Model Excel.",
         });
       }
       const sessionDate = dateOnlyText(session.session_date);

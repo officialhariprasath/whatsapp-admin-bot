@@ -105,6 +105,9 @@ async function endFor(from) {
   await send(textMsg(from, "/end"));
 }
 
+const completed = (slot, count) =>
+  `✅ Session completed\n\nGroup: ${GROUP}\nTime slot: ${slot}\nMessages received: ${count}\n\n🎉 All done!\n🧾 Your results will be shared soon.`;
+
 function excelColumnB(filePath) {
   const wb = XLSX.readFile(filePath);
   const ws = wb.Sheets.Raw_Output;
@@ -342,7 +345,7 @@ describe("WhatsApp webhook under load: fast reply, dedupe, ordering, export queu
 
   // ---------------- /end and the Excel queue ----------------
 
-  it("/end replies at once, exports in the background, sends the file and frees the slot", async () => {
+  it("/end replies once with the summary, exports in the background without sending the file and frees the slot", async () => {
     const s = await startSlot(AGENT_FROM, "10PM");
     await send(textMsg(AGENT_FROM, "E1"));
     await clearOutbox();
@@ -356,16 +359,59 @@ describe("WhatsApp webhook under load: fast reply, dedupe, ordering, export queu
     assert.equal(row.export_state, "done");
     assert.ok(fs.existsSync(row.excel_path));
 
-    const box = (await outbox()).filter((m) => m.to === AGENT_FROM);
-    assert.equal(box.filter((m) => /Session ended/.test(m.body || "")).length, 1, "duplicate /end ignored");
-    const docs = box.filter((m) => m.type === "document");
-    assert.equal(docs.length, 1);
-    assert.match(docs[0].caption, /1 message/);
-    assert.ok(box.indexOf(box.find((m) => /Session ended/.test(m.body || ""))) < box.indexOf(docs[0]));
+    assert.deepEqual(await outbox(), [{ to: AGENT_FROM, type: "text", body: completed("10PM", 1) }], "one summary, no file, duplicate /end ignored");
+    const dl = await fetch(`${BASE}/api/download/${s.id}`, { headers: { "x-auth-token": adminToken } });
+    assert.equal(dl.status, 200, "the Excel stays available on the dashboard");
 
     const again = await startSlot(AGENT_FROM, "10PM");
     assert.notEqual(again.id, s.id);
     await endFor(AGENT_FROM);
+  });
+
+  it("accepts start and end without a slash, in any letter case", async () => {
+    for (const [start, end] of [["start", "end"], ["Start", "End"], ["START", "END"], ["  sTaRt \n", " eNd "], ["/start", "/End"]]) {
+      await clearOutbox();
+      await send(textMsg(AGENT_FROM, start));
+      const [list] = await outbox();
+      assert.equal(list?.type, "list", JSON.stringify(start));
+      assert.ok(list.rows.some((r) => r.id === `GROUP_${GROUP}`));
+      const s = await startSlot(AGENT_FROM, "6PM");
+      await send(textMsg(AGENT_FROM, "A 1 2set"), textMsg(AGENT_FROM, "B 2 3set"));
+      await clearOutbox();
+      await send(textMsg(AGENT_FROM, end));
+      assert.equal((await db.getSessionById(s.id)).status, "excel_ready", JSON.stringify(end));
+      assert.deepEqual((await outbox()).map((m) => m.body), [completed("6PM", 2)]);
+    }
+    await clearOutbox();
+    await send(textMsg(AGENT_FROM, "End"), textMsg(UNKNOWN_FROM, "start"), textMsg(UNKNOWN_FROM, "End"));
+    const box = await outbox();
+    assert.match(box.find((m) => m.to === AGENT_FROM).body, /No active session/);
+    assert.equal(box.filter((m) => m.to === UNKNOWN_FROM && /not registered/i.test(m.body)).length, 2);
+  });
+
+  it("stores messages that only contain the words start or end", async () => {
+    const s = await startSlot(AGENT_FROM, "6PM");
+    const texts = ["end 45 10", "the end", "ending", "start 12", "restart", "A 5\nend"];
+    await clearOutbox();
+    await send(...texts.map((t) => textMsg(AGENT_FROM, t)));
+    assert.deepEqual(await messageContents(s.id), texts);
+    assert.deepEqual(await outbox(), []);
+    await send(textMsg(AGENT_FROM, "end"));
+  });
+
+  it("tells users to send Start and End", async () => {
+    await clearOutbox();
+    await send(pick(AGENT_FROM, "TIME_6PM"));
+    await startSlot(AGENT_FROM, "6PM");
+    await startSlot(AGENT_FROM, "6PM");
+    const bodies = (await outbox()).filter((m) => m.type === "text").map((m) => m.body);
+    assert.match(bodies[0], /Start/);
+    assert.match(bodies[1], /Send End when finished/);
+    assert.match(bodies[2], /Send End first/);
+    assert.ok(bodies.every((b) => !/\/(start|end)/.test(b)));
+    await clearOutbox();
+    await send(textMsg(AGENT_FROM, "end"));
+    assert.deepEqual((await outbox()).map((m) => m.body), [completed("6PM", 0)]);
   });
 
   it("includes a message sent right before /end (per-sender order)", async () => {
@@ -393,8 +439,8 @@ describe("WhatsApp webhook under load: fast reply, dedupe, ordering, export queu
     assert.equal(rb.status, "excel_ready");
     assert.deepEqual(excelColumnB(ra.excel_path), ["AGENT ROW"]);
     assert.deepEqual(excelColumnB(rb.excel_path), ["ADMIN ROW"]);
-    const docs = (await outbox()).filter((m) => m.type === "document");
-    assert.deepEqual(docs.map((d) => d.to).sort(), [ADMIN_FROM, AGENT_FROM].sort());
+    const sent = Object.fromEntries((await outbox()).map((m) => [m.to, m.body]));
+    assert.deepEqual(sent, { [AGENT_FROM]: completed("3PM", 1), [ADMIN_FROM]: completed("6PM", 1) });
   });
 
   it("retries a failed Excel build and succeeds on the next try", async () => {
@@ -408,7 +454,7 @@ describe("WhatsApp webhook under load: fast reply, dedupe, ordering, export queu
     assert.equal(row.export_attempts, 1);
   });
 
-  it("gives up after 3 failed builds and tells the sender", async () => {
+  it("gives up after 3 failed builds and keeps the messages", async () => {
     const s = await startSlot(AGENT_FROM, "9PM");
     await send(textMsg(AGENT_FROM, "FAIL ROW"));
     await clearOutbox();
@@ -419,9 +465,7 @@ describe("WhatsApp webhook under load: fast reply, dedupe, ordering, export queu
     assert.equal(row.export_state, "failed");
     assert.equal(row.export_attempts, 3);
     assert.deepEqual(await messageContents(s.id), ["FAIL ROW"], "messages are kept");
-    const box = (await outbox()).filter((m) => m.to === AGENT_FROM);
-    assert.ok(box.some((m) => /Could not prepare the Excel/.test(m.body || "")));
-    assert.equal(box.some((m) => m.type === "document"), false);
+    assert.deepEqual(await outbox(), [{ to: AGENT_FROM, type: "text", body: completed("9PM", 1) }]);
     const again = await startSlot(AGENT_FROM, "9PM");
     assert.notEqual(again.id, s.id, "slot is free after a failed export");
     await endFor(AGENT_FROM);
@@ -455,7 +499,8 @@ describe("WhatsApp webhook under load: fast reply, dedupe, ordering, export queu
       [seeded.body.id]
     );
     assert.ok(rows[0].processed_at, "inbox row marked processed");
-    assert.ok((await outbox()).some((m) => m.type === "document" && m.to === AGENT_FROM));
+    assert.ok(fs.existsSync(row.excel_path));
+    assert.deepEqual(await outbox(), [], "recovered exports send nothing on WhatsApp");
   });
 
   it("still denies unknown numbers and marks their inbox rows processed", async () => {

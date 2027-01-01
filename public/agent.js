@@ -164,6 +164,12 @@ function agentSessionActionsHtml(s, dateStr = getTodayIndiaIso()) {
   return parts.filter(Boolean).join("");
 }
 
+function agentDailyBillHtml(code, dateStr, sessions) {
+  return typeof renderDailyBillButtonHtml === "function"
+    ? renderDailyBillButtonHtml(code, dateStr, sessions, { role: "agent", perms: agentPerms, compact: true })
+    : "";
+}
+
 function downloadAgentExcel(sessionId) {
   const token = localStorage.getItem("authToken") || "";
   window.open(`/api/download/${sessionId}?token=${encodeURIComponent(token)}`, "_blank");
@@ -244,6 +250,7 @@ async function loadDashboard() {
               .join("")}</details>`
           : "";
       const billActions = agentSessionActionsHtml(r);
+      const dayBtn = agentDailyBillHtml(r.group_code, getTodayIndiaIso(), [r, ...others]);
       return `<tr>
         <td>${escapeHtml(r.group_code)}${extra}</td>
         <td>${escapeHtml(r.status || "idle")}</td>
@@ -253,6 +260,7 @@ async function loadDashboard() {
           <div style="display:flex;flex-wrap:wrap;gap:6px;align-items:center">
             <button class="btn btn-secondary btn-sm" data-agt-stats="${escapeHtml(r.group_code)}">Stats</button>
             ${billActions}
+            ${dayBtn}
           </div>
         </td>
       </tr>`;
@@ -387,9 +395,14 @@ async function loadSessions() {
     tbody.innerHTML = '<tr><td colspan="6" class="empty">No sessions for this date.</td></tr>';
     return;
   }
+  // One full day button per group, on its first row.
+  const seen = new Set();
   tbody.innerHTML = rows
     .map((s) => {
-      const billBtns = agentSessionActionsHtml(s, date);
+      const first = !seen.has(s.group_code);
+      seen.add(s.group_code);
+      const billBtns = agentSessionActionsHtml(s, date) +
+        (first ? agentDailyBillHtml(s.group_code, date, rows.filter((o) => o.group_code === s.group_code)) : "");
       const fallback =
         s.status === "excel_ready" || s.excel_path
           ? `<span class="badge badge-excel_ready">Excel ready</span>`

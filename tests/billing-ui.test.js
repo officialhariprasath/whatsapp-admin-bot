@@ -23,7 +23,7 @@ describe("billing-ui: Final Bill card rendering", () => {
     assert.equal(formatBillNumber(0), "0");
   });
 
-  it("renders all 16 KL Report rows, group/slot/date, leading-zero result, and Sub Total", () => {
+  it("renders Daily Report rows, group/slot/date, leading-zero result, and Sub Total", () => {
     const html = renderKlBillCardHtml({
       sessionId: 28,
       groupCode: "BILL_CHECKV2",
@@ -41,7 +41,7 @@ describe("billing-ui: Final Bill card rendering", () => {
         subTotal: { qty: 15, tRate: 156, prize: 1100, balance: -944 },
       },
     });
-    assert.match(html, /KL Report/);
+    assert.match(html, /Daily Report/);
     assert.match(html, /BILL_CHECKV2/);
     assert.match(html, /0042/, "Leading-zero draw result must render intact");
     assert.match(html, /Sub Total/);

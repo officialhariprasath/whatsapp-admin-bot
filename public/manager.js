@@ -620,6 +620,9 @@ function renderGroupSlotCards(data) {
   const cards = document.getElementById("groupSlotCards");
   const slots = data.slots || [];
   setGroupSummary(groupSlotsSummary(slots));
+  if (typeof renderDailyBillButtonHtml === "function") {
+    setDailyBillButton(renderDailyBillButtonHtml(data.code, data.date, slots.map((s) => s.session), { role: "manager", perms: managerPerms, counts: data.dailyBill }));
+  }
   if (!slots.length) {
     cards.innerHTML = `<p class="empty" style="grid-column:1/-1;text-align:center;padding:24px;">No time slots configured.</p>`;
     return;

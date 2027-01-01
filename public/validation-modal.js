@@ -298,6 +298,21 @@
     return `<div class="kl-session-actions">${btns.join("")}</div>`;
   }
 
+  /** Opens the combined bill of a group's day; offered once at least one session is validated. */
+  function renderDailyBillButtonHtml(code, dateStr, sessions, { role = "admin", perms = null, compact = false, counts = null } = {}) {
+    if (!code || !effectivePerms(role, perms).final_bill) return "";
+    const list = (sessions || []).filter((s) => s && (s.id ?? s.session_id));
+    const ready = counts ? Number(counts.ready) || 0 : list.filter((s) => {
+      const hasModel = Boolean(s.has_model_excel || s.model_excel_path || s.model_uploaded_at);
+      return s.is_validated || s.validated_at || (hasModel && (Number(s.approved_si) || 0) === (Number(s.total_si) || 0));
+    }).length;
+    if (!ready) return "";
+    const count = `${ready} of ${counts ? Number(counts.total) || ready : list.length}`;
+    return `<button type="button" class="btn ${compact ? "btn-outline" : "btn-primary"} btn-sm kl-daily-bill-btn${compact ? " is-compact" : ""}" data-bill-action="daily-bill" data-group="${esc(code)}" data-date="${esc(dateStr)}" title="Combined bill for ${esc(code)}: ${count} sessions validated">
+      <i class="fa-solid fa-layer-group" aria-hidden="true"></i> Full Day Bill${compact ? "" : ` <span class="kl-daily-bill-count">${count}</span>`}
+    </button>`;
+  }
+
   /**
    * Renders the shared Date + Slot Results strip for Admin & Manager.
    */
@@ -1216,6 +1231,11 @@
           showToast,
           onFallbackImage: onLegacyBillView,
         });
+      } else if (action === "daily-bill" && window.openDailyBillModal) {
+        if (btn.getAttribute("aria-busy") === "true") return;
+        btn.setAttribute("aria-busy", "true");
+        window.openDailyBillModal(btn.dataset.group, btn.dataset.date, { apiFetch, showToast })
+          .finally(() => btn.removeAttribute("aria-busy"));
       } else if (action === "final-bill-png" && sid && window.quickDownloadFinalBillPng) {
         window.quickDownloadFinalBillPng(sid, { apiFetch, showToast });
       } else if (action === "set-slot-result") {
@@ -1244,6 +1264,7 @@
     filterValidationItems,
     canAdvanceNextSi,
     renderSessionBillingActionsHtml,
+    renderDailyBillButtonHtml,
     renderSlotResultsBarHtml,
     setBillingPermissions,
     siAccuracyText,

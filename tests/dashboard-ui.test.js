@@ -70,7 +70,7 @@ describe("in-app billing portal wiring & role separation", () => {
       assert.match(html, /<script src="\/validation-modal\.js"><\/script>/);
     }
     const sw = read("sw.js");
-    assert.match(sw, /billmaster-v35/);
+    assert.match(sw, /billmaster-v36/);
     assert.match(sw, /"\/final-bill\.js"/);
     assert.match(sw, /"\/validation-modal\.js"/);
   });

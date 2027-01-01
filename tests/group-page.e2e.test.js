@@ -87,7 +87,7 @@ describe("group page end to end", { skip: !BROWSER || typeof WebSocket === "unde
   const shareBill = async () => {
     await until(`!!__t.vis("#inAppFinalBillShareBtn:not(:disabled)")`);
     await click("#inAppFinalBillShareBtn");
-    assert.equal(await js("window.__shared"), `Final_Bill_${G}_${date}_8PM.png`);
+    assert.equal(await js("window.__shared"), `Daily_Report_${G}_${date.slice(8)}-${date.slice(5, 7)}-${date.slice(2, 4)}_8PM.png`);
     await click("#inAppFinalBillClose");
   };
   const shareFromPortal = async () => {

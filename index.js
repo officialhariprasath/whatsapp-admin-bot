@@ -82,6 +82,8 @@ const {
   buildEditedJsonString,
   parseModelWorkbook,
   calculateKlReport,
+  buildDailyReport,
+  compareSlots,
   buildValidatedWorkbook,
   aggregateKlReports,
   buildKlSummaryWorkbook,
@@ -1554,6 +1556,10 @@ app.get("/api/dashboard/sessions", resolveUser, async (req, res) => {
   }
 });
 
+const hasFinalBill = (s) =>
+  Boolean(s.model_excel_path || s.model_uploaded_at) &&
+  (Boolean(s.validated_at) || (Number(s.approved_si) || 0) === (Number(s.total_si) || 0));
+
 /** Per-group view: each configured time slot + session on a given date (admin + assigned agents). */
 app.get("/api/dashboard/groups/:code/slot-detail", resolveUser, async (req, res) => {
   try {
@@ -1609,6 +1615,8 @@ app.get("/api/dashboard/groups/:code/slot-detail", resolveUser, async (req, res)
       date,
       times,
       slots,
+      // Counts every session of the day, including ones the slot cards do not show.
+      dailyBill: { ready: sessions.filter(hasFinalBill).length, total: sessions.length },
     });
   } catch (err) {
     res.status(500).json({ error: err.message });
@@ -2027,6 +2035,54 @@ app.put("/api/sessions/:id/validation/:siNo", resolveUser, requireSessionPermiss
   }
 });
 
+/** The bill of one session, priced with the rates it was generated with. */
+async function computeSessionBill(session) {
+  const [siItems, rates] = await Promise.all([
+    db.getSessionSiItems(session.id),
+    db.getSessionRateConfig(session),
+  ]);
+  const flatRows = siItems.filter((it) => it.is_approved).flatMap((it) => it.approved_rows || []);
+  return {
+    report: calculateKlReport(flatRows, session.slot_result || "", rates.config),
+    ratesOutdated: rates.outdated,
+    skippedRows: rateCfg.findOutOfRangeRows(flatRows, rates.config).length,
+  };
+}
+
+/** All validated bills of one group on one day, with a grand total. */
+app.get("/api/groups/:code/daily-bill", resolveUser, requirePermission("final_bill"), async (req, res) => {
+  try {
+    const code = String(req.params.code || "").trim().toUpperCase();
+    const date = resolveDateParam(req.query.date);
+    if (!date) return res.status(400).json({ error: "Invalid date (YYYY-MM-DD)" });
+    const usable = code && code.length <= 50 && !code.includes("\0");
+    if (!usable || !(await userCanAccessGroup(req.user, code))) {
+      return req.user.role === "admin" ? res.status(404).json({ error: "Group not found" }) : res.status(403).json({ error: "Forbidden" });
+    }
+    const sessions = await db.getSessionsForGroupAndDate(code, date);
+    const done = sessions.filter(hasFinalBill);
+    if (!done.length) {
+      return res.status(404).json({ code: "NO_VALIDATED_BILLS", error: "No validated bills for this day yet" });
+    }
+    const bills = await Promise.all(done.map(async (s) => ({ sessionId: s.id, slot: s.slot, ...(await computeSessionBill(s)) })));
+    const pending = sessions
+      .filter((s) => !hasFinalBill(s))
+      .map((s) => ({ sessionId: s.id, slot: s.slot }))
+      .sort(compareSlots)
+      .map((s) => s.slot);
+    res.json({
+      groupCode: done[0].group_code,
+      date,
+      ...buildDailyReport(bills),
+      pending,
+      skippedRows: bills.reduce((n, b) => n + b.skippedRows, 0),
+      ratesOutdated: bills.some((b) => b.ratesOutdated) && (await userCan(req.user, "validate")),
+    });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 app.get("/api/sessions/:id/final-bill", resolveUser, requirePermission("final_bill"), async (req, res) => {
   try {
     const sessionId = parsePositiveIntId(req.params.id);
@@ -2057,20 +2113,7 @@ app.get("/api/sessions/:id/final-bill", resolveUser, requirePermission("final_bi
       });
     }
 
-    const [siItems, rates] = await Promise.all([
-      db.getSessionSiItems(session.id),
-      db.getSessionRateConfig(session),
-    ]);
-    const rateConfig = rates.config;
-    const flatRows = [];
-    for (const item of siItems) {
-      if (!item.is_approved) continue;
-      for (const r of item.approved_rows || []) {
-        flatRows.push(r);
-      }
-    }
-
-    const report = calculateKlReport(flatRows, session.slot_result || "", rateConfig);
+    const { report, ratesOutdated, skippedRows } = await computeSessionBill(session);
     res.json({
       sessionId: session.id,
       groupCode: session.group_code,
@@ -2084,8 +2127,8 @@ app.get("/api/sessions/:id/final-bill", resolveUser, requirePermission("final_bi
       result4d: report.result4d,
       hasResult: report.hasResult,
       report,
-      ratesOutdated: rates.outdated && (await userCan(req.user, "validate")),
-      skippedRows: rateCfg.findOutOfRangeRows(flatRows, rateConfig).length,
+      ratesOutdated: ratesOutdated && (await userCan(req.user, "validate")),
+      skippedRows,
       hasFallbackImage: Boolean(session.bill_image_path) && (await userCan(req.user, "bill_view")),
     });
   } catch (err) {

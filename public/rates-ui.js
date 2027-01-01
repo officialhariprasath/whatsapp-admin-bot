@@ -315,7 +315,18 @@
     if (t) t.hidden = inp.value === todayIso();
   }
   /** Starts a slot load; the returned check is true only while it is still the latest one. */
-  let loadSeq = 0, shownDay = "";
+  let loadSeq = 0, shownDay = "", dailyBtn = "";
+  /** Keeps the full day button at the end of the results strip, which loads separately. */
+  function placeDailyBillButton() {
+    const host = document.getElementById("groupSlotsResultsBar");
+    if (!host) return;
+    host.querySelectorAll(".kl-daily-bill-btn").forEach((b) => b.remove());
+    if (dailyBtn) (host.querySelector(".kl-slot-results-bar") || host).insertAdjacentHTML("beforeend", dailyBtn);
+  }
+  function setDailyBillButton(html) {
+    dailyBtn = html || "";
+    placeDailyBillButton();
+  }
   function beginGroupSlotsLoad(code) {
     syncGroupDateNav();
     const seq = ++loadSeq;
@@ -324,12 +335,14 @@
     if (shownDay !== code + "|" + day) {
       shownDay = code + "|" + day;
       setGroupSummary("");
+      dailyBtn = "";
       document.getElementById("groupSlotsResultsBar").innerHTML = "";
     }
     return () => seq === loadSeq && inp.value === day;
   }
   function groupSlotsLoadFailed() {
     setGroupSummary("");
+    dailyBtn = "";
     document.getElementById("groupSlotsResultsBar").innerHTML = "";
   }
   /** Writes the results strip only if it still belongs to the day on screen. */
@@ -339,6 +352,7 @@
       if (!html) html = `<div class="kl-slot-results-bar" role="alert"><span class="muted">Could not load draw results.</span><button type="button" class="btn btn-secondary btn-sm" onclick="reloadGroupSlotsPage()">Retry</button></div>`;
     }
     if (html) el.innerHTML = html;
+    if (el.id === "groupSlotsResultsBar") placeDailyBillButton();
   }
   /** Puts the main action first in the DOM so keyboard order matches the screen. */
   function promotePrimarySlotActions(cards) {
@@ -422,7 +436,7 @@
   const api = { createRatesDraft, setRatesField, resetRatesField, isRatesFieldCustom, buildRatesPatch, renderRatesEditorHtml,
     renderRatesTableHtml, renderCustomGroupsHtml, groupView, parseGroupPath, groupPath, mountGroupRates, unmountGroupRates,
     confirmLeaveGroupRates, showGroupView, mountDefaultRatesEditor,
-    shiftIsoDate, beginGroupSlotsLoad, groupSlotsLoadFailed, setResultsStrip, promotePrimarySlotActions, stepGroupDate, groupSlotsSummary, setGroupSummary, idleSlotCardHtml, slotMetaHtml };
+    shiftIsoDate, beginGroupSlotsLoad, groupSlotsLoadFailed, setResultsStrip, setDailyBillButton, promotePrimarySlotActions, stepGroupDate, groupSlotsSummary, setGroupSummary, idleSlotCardHtml, slotMetaHtml };
   if (typeof module !== "undefined" && module.exports) module.exports = api;
   else Object.assign(root, api);
 })(typeof window !== "undefined" ? window : globalThis);

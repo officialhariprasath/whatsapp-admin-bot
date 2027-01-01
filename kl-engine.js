@@ -633,6 +633,31 @@ function calculateKlReport(finalRows, resultRaw, rateConfig = DEFAULT_RATE_CONFI
   };
 }
 
+/** Minutes after midnight for "1PM", "1:30 PM" or "13:30"; unknown names sort last. */
+function slotMinutes(slot) {
+  const m = /^(\d{1,2})(?::(\d{2}))?\s*(AM|PM)?$/i.exec(String(slot || "").trim());
+  if (!m || (!m[2] && !m[3])) return Infinity;
+  let h = Number(m[1]);
+  if (m[3]) h = (h % 12) + (m[3].toUpperCase() === "PM" ? 12 : 0);
+  return h * 60 + Number(m[2] || 0);
+}
+
+function compareSlots(a, b) {
+  const x = slotMinutes(a.slot), y = slotMinutes(b.slot);
+  if (x !== y) return x < y ? -1 : 1;
+  return String(a.slot).localeCompare(String(b.slot)) || (Number(a.sessionId) || 0) - (Number(b.sessionId) || 0);
+}
+
+/** Combines one group's bills for a day: draws in time order plus the sum of their subtotals. */
+function buildDailyReport(items = []) {
+  const grandTotal = { qty: 0, tRate: 0, prize: 0, balance: 0 };
+  const draws = [...items].sort(compareSlots).map(({ sessionId, slot, report }) => {
+    for (const k of Object.keys(grandTotal)) grandTotal[k] = round6(grandTotal[k] + (Number(report.subTotal?.[k]) || 0));
+    return { sessionId, slot, hasResult: Boolean(report.hasResult), result4d: report.result4d || null, report };
+  });
+  return { draws, grandTotal };
+}
+
 // --- OpenXML helpers for Validated .xlsm generation ---
 
 function asArray(v) {
@@ -1186,6 +1211,8 @@ module.exports = {
   buildEditedJsonString,
   parseModelWorkbook,
   calculateKlReport,
+  buildDailyReport,
+  compareSlots,
   buildValidatedWorkbook,
   aggregateKlReports,
   siAccuracy,

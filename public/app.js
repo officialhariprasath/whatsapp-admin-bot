@@ -1051,6 +1051,9 @@ function renderGroupSlotCards(data) {
   if (!cards) return;
   const slots = data.slots || [];
   setGroupSummary(groupSlotsSummary(slots));
+  if (typeof renderDailyBillButtonHtml === "function") {
+    setDailyBillButton(renderDailyBillButtonHtml(data.code, data.date, slots.map((s) => s.session), { role: userRole || "admin", counts: data.dailyBill }));
+  }
   const allowBillUpload = canUploadBill();
   if (!slots.length) {
     cards.innerHTML = `<p class="empty" style="grid-column:1/-1;text-align:center;padding:24px;">No time slots configured for this group.</p>`;

@@ -97,10 +97,10 @@ describe("sharing the final bill", { skip: !BROWSER || typeof WebSocket === "und
     assert.equal(await js(`document.querySelector("${S}").click(), shared.length`), 1, "share starts synchronously, as iOS requires");
     const [s] = await js("shared");
     assert.deepEqual(s.keys, ["files"]);
-    assert.equal(s.files[0].name, "Final_Bill_NORTH_2026-12-30_8PM.png");
+    assert.equal(s.files[0].name, "Daily_Report_NORTH_30-12-26_8PM.png");
     assert.equal(s.files[0].type, "image/png");
     assert.ok(s.files[0].isFile && s.files[0].size > 1000);
-    assert.equal(await js("createImageBitmap(lastFile).then((b) => b.width)"), 1360);
+    assert.equal(await js("createImageBitmap(lastFile).then((b) => b.width)"), 1356);
     assert.deepEqual(await js("downloads"), []);
     assert.ok(await js(`document.getElementById("inAppFinalBillModal").classList.contains("show")`));
   });
@@ -111,7 +111,7 @@ describe("sharing the final bill", { skip: !BROWSER || typeof WebSocket === "und
     await ready();
     await sleep(200);
     await click(S);
-    assert.equal((await js("shared")).at(-1).files[0].name, "Final_Bill_EAST_2026-12-30_8PM.png");
+    assert.equal((await js("shared")).at(-1).files[0].name, "Daily_Report_EAST_30-12-26_8PM.png");
   });
 
   it("ignores a cancelled share and a second tap while the sheet is open", async () => {
@@ -136,7 +136,7 @@ describe("sharing the final bill", { skip: !BROWSER || typeof WebSocket === "und
     assert.deepEqual(await js("downloads"), []);
     await click(D);
     await until("downloads.length === 1");
-    assert.deepEqual(await js("downloads"), ["Final_Bill_EAST_2026-12-30_8PM.png"]);
+    assert.deepEqual(await js("downloads"), ["Daily_Report_EAST_30-12-26_8PM.png"]);
     await js(`fail = ""`);
     await click(S);
     assert.equal(await note(), "");

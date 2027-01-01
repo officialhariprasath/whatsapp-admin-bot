@@ -301,6 +301,25 @@ describe("RunPod automation edge cases", () => {
     assert.equal("ai_job_id" in row, false);
   });
 
+  it("hides the GPU job id from SI approval session JSON", async () => {
+    stub.state.mode = "ok";
+    stub.state.delayMs = 20;
+    stub.state.resultBuffer = makeBillBuffer();
+    const sid = await runSlot("8PM");
+    await waitFor(async () => (await db.getSessionById(sid))?.model_excel_path);
+    const validation = await api(`/api/sessions/${sid}/validation`, { headers: { "x-auth-token": adminToken } });
+    assert.equal(validation.res.status, 200);
+    const item = (validation.body.items || [])[0];
+    assert.ok(item);
+    const approve = await api(`/api/sessions/${sid}/validation/${item.si_no}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json", "x-auth-token": adminToken },
+      body: JSON.stringify({ rows: item.raw_rows || item.approved_rows || [{ board: "BC", no: "04", price: 12, set: 2 }] }),
+    });
+    assert.equal(approve.res.status, 200, approve.body.error);
+    assert.equal("ai_job_id" in (approve.body.session || {}), false);
+  });
+
   it("processes two ended sessions one after another on the single GPU queue", async () => {
     stub.state.mode = "ok";
     stub.state.delayMs = 250;

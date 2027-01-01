@@ -2008,7 +2008,7 @@ app.put("/api/sessions/:id/validation/:siNo", resolveUser, requireSessionPermiss
       return res.status(404).json({ error: `SI.No ${siNo} not found in this session` });
     }
     notifyOrg(req.user.orgId);
-    const { excel_path, bill_image_path, model_excel_path, validated_excel_path, ...sessionRest } =
+    const { excel_path, bill_image_path, model_excel_path, validated_excel_path, ai_job_id, ...sessionRest } =
       result.session || {};
     res.json({
       success: true,

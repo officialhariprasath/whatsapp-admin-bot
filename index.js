@@ -43,6 +43,8 @@ const { todayIndia, hourInTimeZone, minuteInTimeZone, DEFAULT_TZ } = require("./
 const { createParseflowClient, isValidParseflowKey, maskParseflowKey, resolveParseflowConfig } = require("./parseflow-client");
 const { DEFAULT_ALERT_LIMITS, parseAlertLimits, creditAlert, createCreditMeter } = require("./parseflow-credits");
 const { createMonitorBridge } = require("./monitor-bridge");
+const { resolveRunpodConfig } = require("./runpod-config");
+const { createRunpodClient } = require("./runpod-client");
 
 const parseflowConfig = resolveParseflowConfig();
 const parseflow = createParseflowClient({ baseUrl: parseflowConfig.apiUrl, timeoutMs: 10000 });
@@ -1003,31 +1005,191 @@ async function exportSession(sessionId) {
   }
 
   await notifyGroupOrg(session.group_code);
+  await queueSessionAiProcess(session.id);
 }
 
 const exportQueue = createSerialJobQueue(exportSession, {
   onError: (err, id) => console.error(`Excel export queue (${id}):`, err.message),
 });
 
+function sessionHasModel(session) {
+  return Boolean(session?.model_excel_path || session?.model_uploaded_at);
+}
+
+async function persistModelWorkbook(session, buffer, { mode = "reset", originalName = "model.xlsm", resumeLogMap = null, editedLogSet = null, onlyIfMissing = false } = {}) {
+  const parsed = parseModelWorkbook(buffer);
+  const unstorable = parsed.siBlocks.find((b) => [...String(b.confidence ?? "")].length > 32);
+  if (unstorable) {
+    const err = new Error(`SI.No ${unstorable.si_no}: Confidence is longer than 32 characters`);
+    err.status = 400;
+    throw err;
+  }
+
+  ensureModelExcelsDir();
+  const ext = path.extname(originalName || "").toLowerCase() === ".xlsx" ? ".xlsx" : ".xlsm";
+  const savedPath = path.join(MODEL_EXCELS_DIR, `model_${session.id}_${Date.now()}${ext}`);
+  fs.writeFileSync(savedPath, buffer);
+
+  const oldModelPath = session.model_excel_path;
+  const oldValidatedPath = session.validated_excel_path;
+  let updated;
+  try {
+    updated = await db.replaceSessionSiItems(session.id, parsed.siBlocks, {
+      mode,
+      modelExcelPath: savedPath,
+      resumeLogMap: mode === "reset" ? (resumeLogMap ?? parsed.resumeLogMap) : null,
+      editedLogSet: mode === "reset" ? (editedLogSet ?? parsed.editedLogSet) : null,
+      onlyIfMissing,
+    });
+  } catch (dbErr) {
+    unlinkQuietly(savedPath);
+    if (dbErr.code === "MODEL_ALREADY_SAVED") return { skipped: true };
+    throw dbErr;
+  }
+
+  if (oldModelPath && oldModelPath !== savedPath) unlinkQuietly(oldModelPath);
+  if (oldValidatedPath) unlinkQuietly(oldValidatedPath);
+  unlinkQuietly(path.join(VALIDATED_EXCELS_DIR, `validated_${session.id}.xlsm`));
+  unlinkQuietly(path.join(VALIDATED_EXCELS_DIR, `validated_${session.id}.xlsx`));
+  return { parsed, updated, savedPath };
+}
+
+async function markAiFailed(session, message) {
+  await db.setSessionAiState(session.id, {
+    status: "failed",
+    error: message || "AI processing failed",
+    finished: true,
+  });
+  await notifyGroupOrg(session.group_code);
+}
+
+async function processSessionAi(sessionId) {
+  const cfg = resolveRunpodConfig();
+  if (!cfg.enabled) return;
+
+  let session = await db.getSessionById(sessionId);
+  if (!session) return;
+  if (sessionHasModel(session)) {
+    await db.setSessionAiState(session.id, { status: "done", error: null, finished: true });
+    return;
+  }
+  if (!session.excel_path || !fs.existsSync(session.excel_path)) {
+    await markAiFailed(session, "Bot Excel file is missing");
+    return;
+  }
+
+  const charge = await creditMeter.charge({
+    orgId: session.org_id,
+    sessionId: session.id,
+    messages: Number(session.message_count) || 0,
+    description: `${session.group_code} · ${dateOnlyText(session.session_date)} · ${session.slot}`,
+    isAdmin: true,
+  });
+  if (!charge.ok) {
+    await markAiFailed(session, charge.error || "ParseFlow credits could not be charged");
+    return;
+  }
+
+  await db.setSessionAiState(session.id, { status: "running", error: null, started: true });
+  await notifyGroupOrg(session.group_code);
+
+  const destPath = path.join(MODEL_EXCELS_DIR, `ai_${session.id}_${Date.now()}.xlsm`);
+  try {
+    ensureModelExcelsDir();
+    const client = createRunpodClient({
+      baseUrl: cfg.apiUrl,
+      apiKey: cfg.apiKey,
+      pollIntervalMs: cfg.pollIntervalMs,
+      pollTimeoutMs: cfg.pollTimeoutMs,
+      requestTimeoutMs: cfg.requestTimeoutMs,
+    });
+    if (session.ai_job_id && session.ai_status === "running") {
+      try {
+        await client.resumeJob(session.ai_job_id, destPath);
+      } catch (resumeErr) {
+        if (!/404|not found/i.test(resumeErr.message || "")) throw resumeErr;
+        await client.processFile(session.excel_path, destPath, {
+          onJobId: (jobId) => db.setSessionAiState(session.id, { jobId }),
+        });
+      }
+    } else {
+      await client.processFile(session.excel_path, destPath, {
+        onJobId: (jobId) => db.setSessionAiState(session.id, { jobId }),
+      });
+    }
+
+    session = await db.getSessionById(session.id);
+    if (sessionHasModel(session)) {
+      unlinkQuietly(destPath);
+      await db.setSessionAiState(session.id, { status: "done", error: null, finished: true });
+      await notifyGroupOrg(session.group_code);
+      return;
+    }
+
+    const buffer = fs.readFileSync(destPath);
+    unlinkQuietly(destPath);
+    const ingested = await persistModelWorkbook(session, buffer, {
+      mode: "reset",
+      originalName: path.basename(session.excel_path).replace(/\.xlsm$/i, "_BILL.xlsm"),
+      onlyIfMissing: true,
+    });
+    if (ingested?.skipped) {
+      await db.setSessionAiState(session.id, { status: "done", error: null, finished: true });
+      await notifyGroupOrg(session.group_code);
+      return;
+    }
+    await db.setSessionAiState(session.id, { status: "done", error: null, finished: true });
+    await notifyGroupOrg(session.group_code);
+  } catch (err) {
+    unlinkQuietly(destPath);
+    session = await db.getSessionById(sessionId);
+    if (sessionHasModel(session)) {
+      await db.setSessionAiState(sessionId, { status: "done", error: null, finished: true });
+      await notifyGroupOrg(session.group_code);
+      return;
+    }
+    console.error(`RunPod process for session ${sessionId}:`, err.message);
+    await markAiFailed(session || { id: sessionId, group_code: session?.group_code }, err.message);
+  }
+}
+
+const aiQueue = createSerialJobQueue(processSessionAi, {
+  onError: (err, id) => console.error(`RunPod queue (${id}):`, err.message),
+});
+
+async function queueSessionAiProcess(sessionId) {
+  const cfg = resolveRunpodConfig();
+  if (!cfg.enabled) return false;
+  const session = await db.getSessionById(sessionId);
+  if (!session || session.status !== "excel_ready" || sessionHasModel(session) || !session.excel_path) return false;
+  await db.setSessionAiState(sessionId, { status: "queued", error: null });
+  aiQueue.enqueue(sessionId);
+  await notifyGroupOrg(session.group_code);
+  return true;
+}
+
 async function runRecovery() {
   const pending = await db.inboxPending();
   for (const row of pending) scheduleInboxRow(row);
   const exports = await db.sessionsPendingExport();
   for (const id of exports) exportQueue.enqueue(id);
+  const pendingAi = resolveRunpodConfig().enabled ? await db.sessionsPendingAiProcess() : [];
+  for (const id of pendingAi) aiQueue.enqueue(id);
   const pruned = await db.inboxPrune(7);
-  if (pending.length || exports.length || pruned) {
+  if (pending.length || exports.length || pendingAi.length || pruned) {
     console.log(
-      `Recovery: ${pending.length} webhook message(s), ${exports.length} Excel export(s), pruned ${pruned}`
+      `Recovery: ${pending.length} webhook message(s), ${exports.length} Excel export(s), ${pendingAi.length} AI job(s), pruned ${pruned}`
     );
   }
-  return { inbox: pending.length, exports: exports.length, pruned };
+  return { inbox: pending.length, exports: exports.length, ai: pendingAi.length, pruned };
 }
 
 async function waitForPipelineIdle() {
   for (let i = 0; i < 50; i += 1) {
     await senderRunner.idle();
     await exportQueue.idle();
-    if (senderRunner.pending === 0 && exportQueue.size === 0) return;
+    await aiQueue.idle();
+    if (senderRunner.pending === 0 && exportQueue.size === 0 && aiQueue.size === 0) return;
   }
 }
 
@@ -1428,6 +1590,8 @@ app.get("/api/dashboard/groups/:code/slot-detail", resolveUser, async (req, res)
               has_excel: Boolean(session.excel_path),
               has_bill: Boolean(session.bill_image_path),
               has_model_excel: Boolean(session.model_excel_path || session.model_uploaded_at),
+              ai_status: session.ai_status || null,
+              ai_error: session.ai_error || null,
               total_si: Number(session.total_si) || 0,
               approved_si: Number(session.approved_si) || 0,
               edited_si: Number(session.edited_si) || 0,
@@ -1459,12 +1623,14 @@ app.get("/api/dashboard/sessions/:id", resolveUser, async (req, res) => {
     if (!session) return res.status(404).json({ error: "Session not found" });
     if (!(await assertGroupAccess(req, res, session.group_code))) return;
     const messages = await db.getMessages(session.id);
-    const { excel_path, bill_image_path, model_excel_path, validated_excel_path, ...rest } = session;
+    const { excel_path, bill_image_path, model_excel_path, validated_excel_path, ai_job_id, ...rest } = session;
     res.json({
       ...rest,
       has_excel: Boolean(excel_path),
       has_bill: Boolean(bill_image_path),
       has_model_excel: Boolean(model_excel_path || rest.model_uploaded_at),
+      ai_status: rest.ai_status || null,
+      ai_error: rest.ai_error || null,
       messages,
     });
   } catch (err) {
@@ -1669,40 +1835,28 @@ app.post(
       });
       if (!charge.ok) return res.status(charge.status).json({ code: charge.code, error: charge.error });
 
-      ensureModelExcelsDir();
-      const ext = path.extname(req.file.originalname || "").toLowerCase() === ".xlsx" ? ".xlsx" : ".xlsm";
-      const savedPath = path.join(MODEL_EXCELS_DIR, `model_${session.id}_${Date.now()}${ext}`);
-      fs.writeFileSync(savedPath, req.file.buffer);
-
-      const oldModelPath = session.model_excel_path;
-      const oldValidatedPath = session.validated_excel_path;
-
-      let updated;
+      let ingested;
       try {
-        updated = await db.replaceSessionSiItems(session.id, parsed.siBlocks, {
+        ingested = await persistModelWorkbook(session, req.file.buffer, {
           mode,
-          modelExcelPath: savedPath,
-          resumeLogMap: mode === "reset" ? parsed.resumeLogMap : null,
-          editedLogSet: mode === "reset" ? parsed.editedLogSet : null,
+          originalName: req.file.originalname,
+          resumeLogMap: parsed.resumeLogMap,
+          editedLogSet: parsed.editedLogSet,
         });
-      } catch (dbErr) {
-        unlinkQuietly(savedPath);
-        throw dbErr;
+      } catch (ingestErr) {
+        if (ingestErr.status === 400) return res.status(400).json({ error: ingestErr.message });
+        throw ingestErr;
       }
 
-      if (oldModelPath && oldModelPath !== savedPath) unlinkQuietly(oldModelPath);
-      if (oldValidatedPath) unlinkQuietly(oldValidatedPath);
-      unlinkQuietly(path.join(VALIDATED_EXCELS_DIR, `validated_${session.id}.xlsm`));
-      unlinkQuietly(path.join(VALIDATED_EXCELS_DIR, `validated_${session.id}.xlsx`));
-
+      await db.setSessionAiState(session.id, { status: "done", error: null, finished: true });
       notifyOrg(req.user.orgId);
       res.json({
         success: true,
         sessionId: session.id,
-        totalSi: updated.total_si,
-        approvedSi: updated.approved_si,
-        editedSi: updated.edited_si,
-        isValidated: Boolean(updated.validated_at),
+        totalSi: ingested.updated.total_si,
+        approvedSi: ingested.updated.approved_si,
+        editedSi: ingested.updated.edited_si,
+        isValidated: Boolean(ingested.updated.validated_at),
         creditsCharged: req.user.role === "admin" ? charge.creditsCharged : 0,
       });
     } catch (err) {
@@ -1710,6 +1864,33 @@ app.post(
     }
   }
 );
+
+app.post("/api/sessions/:id/ai-process", resolveUser, requireSessionPermission("model_upload"), async (req, res) => {
+  try {
+    const session = req.billSession;
+    if (!session) return res.status(404).json({ error: "Session not found" });
+    if (["idle", "started", "receiving"].includes(String(session.status || ""))) {
+      return res.status(409).json({ error: "Session is still active. Send End on WhatsApp first." });
+    }
+    if (sessionHasModel(session)) {
+      return res.status(409).json({ error: "Model Excel is already saved for this session" });
+    }
+    if (!session.excel_path || !fs.existsSync(session.excel_path)) {
+      return res.status(404).json({ error: "Bot Excel is not ready yet" });
+    }
+    if (!resolveRunpodConfig().enabled) {
+      return res.status(503).json({ error: "Automatic AI processing is not configured" });
+    }
+    if (session.ai_status === "queued" || session.ai_status === "running") {
+      return res.status(409).json({ error: "AI processing is already running" });
+    }
+    const queued = await queueSessionAiProcess(session.id);
+    if (!queued) return res.status(409).json({ error: "AI processing could not be started" });
+    res.json({ success: true, sessionId: session.id, ai_status: "queued" });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
 
 app.get("/api/sessions/:id/validation", resolveUser, requireSessionPermission("validate"), async (req, res) => {
   try {
@@ -2422,13 +2603,15 @@ app.get("/api/sessions/raw", resolveUser, async (req, res) => {
     if (!date) return res.status(400).json({ error: "Invalid date (YYYY-MM-DD)" });
     const sessions = await sessionsForUser(req.user, date);
     const sanitized = sessions.map(
-      ({ excel_path, bill_image_path, model_excel_path, validated_excel_path, ...rest }) => ({
+      ({ excel_path, bill_image_path, model_excel_path, validated_excel_path, ai_job_id, ...rest }) => ({
         ...rest,
         session_date: dateOnlyText(rest.session_date),
         excel_path: Boolean(excel_path),
         has_excel: Boolean(excel_path),
         has_bill: Boolean(bill_image_path),
         has_model_excel: Boolean(model_excel_path || rest.model_uploaded_at),
+        ai_status: rest.ai_status || null,
+        ai_error: rest.ai_error || null,
         is_validated:
           Boolean(rest.validated_at) ||
           (Boolean(model_excel_path || rest.model_uploaded_at) &&

@@ -35,6 +35,8 @@ function sessionFields(session) {
       edited_si: 0,
       is_validated: false,
       slot_result: null,
+      ai_status: null,
+      ai_error: null,
     };
   }
   const hasModel = Boolean(session.model_excel_path || session.model_uploaded_at);
@@ -57,6 +59,8 @@ function sessionFields(session) {
     edited_si: Number(session.edited_si) || 0,
     is_validated: isValidated,
     slot_result: session.slot_result || null,
+    ai_status: session.ai_status || null,
+    ai_error: session.ai_error || null,
   };
 }
 

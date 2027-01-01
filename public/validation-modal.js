@@ -225,6 +225,24 @@
       </button>`;
 
     if (!hasModel) {
+      const aiStatus = String(session.ai_status || "");
+      if (aiStatus === "queued" || aiStatus === "running") {
+        btns.push(
+          `<span class="badge badge-ai_processing" role="status" aria-atomic="true">AI processing</span>`
+        );
+      } else if (aiStatus === "failed") {
+        const reason = session.ai_error ? ` title="${esc(session.ai_error)}"` : "";
+        btns.push(
+          `<span class="badge badge-ai_failed" role="alert" aria-atomic="true"${reason}>AI failed</span>`
+        );
+        if (can.model_upload) {
+          btns.push(
+            `<button type="button" class="btn btn-outline btn-sm" data-bill-action="ai-retry" data-session-id="${sid}">
+              <i class="fa-solid fa-rotate"></i> Retry AI
+            </button>`
+          );
+        }
+      }
       if (can.model_upload) btns.push(
         `<button type="button" class="btn btn-outline btn-sm" data-bill-action="model-upload" data-session-id="${sid}" data-has-approved="0">
           <i class="fa-solid fa-file-arrow-up"></i> Upload Model Excel
@@ -1176,6 +1194,18 @@
           showToast,
           onUploaded: onRefresh,
         });
+      } else if (action === "ai-retry" && sid) {
+        const doFetch = safeBillingFetch(apiFetch);
+        doFetch(`/api/sessions/${sid}/ai-process`, { method: "POST" })
+          .then(async (res) => {
+            const body = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(body.error || "Retry failed");
+            if (typeof showToast === "function") showToast("AI processing restarted");
+            if (typeof onRefresh === "function") onRefresh();
+          })
+          .catch((err) => {
+            if (typeof showToast === "function") showToast(err.message || "Retry failed");
+          });
       } else if (action === "validate" && sid) {
         openValidationWorkspace(sid, { apiFetch, showToast, onUpdated: onRefresh, getToken });
       } else if (action === "validated-excel" && sid) {

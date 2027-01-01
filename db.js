@@ -399,6 +399,21 @@ async function initBillingTables(conn) {
   await conn.query(
     `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS edited_si INT NOT NULL DEFAULT 0`
   );
+  await conn.query(
+    `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS ai_status VARCHAR(24) DEFAULT NULL`
+  );
+  await conn.query(
+    `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS ai_job_id VARCHAR(64) DEFAULT NULL`
+  );
+  await conn.query(
+    `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS ai_error VARCHAR(500) DEFAULT NULL`
+  );
+  await conn.query(
+    `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS ai_started_at TIMESTAMPTZ DEFAULT NULL`
+  );
+  await conn.query(
+    `ALTER TABLE sessions ADD COLUMN IF NOT EXISTS ai_finished_at TIMESTAMPTZ DEFAULT NULL`
+  );
 
   await conn.query(`
     CREATE TABLE IF NOT EXISTS session_si_items (
@@ -1195,6 +1210,45 @@ async function failExport(session_id, maxAttempts) {
 async function sessionsPendingExport() {
   const { rows } = await pool.query(
     "SELECT id FROM sessions WHERE export_state = 'queued' ORDER BY ended_at ASC NULLS FIRST, id ASC"
+  );
+  return rows.map((r) => r.id);
+}
+
+async function setSessionAiState(sessionId, { status, jobId, error, started = false, finished = false } = {}) {
+  const { rows } = await pool.query(
+    `UPDATE sessions SET
+       ai_status = COALESCE($2, ai_status),
+       ai_job_id = CASE WHEN $3::text IS NULL THEN ai_job_id ELSE $3 END,
+       ai_error = CASE WHEN $4::boolean THEN $5 ELSE ai_error END,
+       ai_started_at = CASE WHEN $6::boolean THEN NOW() ELSE ai_started_at END,
+       ai_finished_at = CASE WHEN $7::boolean THEN NOW() ELSE ai_finished_at END
+     WHERE id = $1
+     RETURNING *`,
+    [
+      sessionId,
+      status || null,
+      jobId == null ? null : String(jobId),
+      error !== undefined,
+      error == null ? null : String(error).slice(0, 500),
+      Boolean(started),
+      Boolean(finished),
+    ]
+  );
+  return rows[0] || null;
+}
+
+async function sessionsPendingAiProcess() {
+  const { rows } = await pool.query(
+    `SELECT id FROM sessions
+     WHERE status = 'excel_ready'
+       AND excel_path IS NOT NULL
+       AND model_excel_path IS NULL
+       AND model_uploaded_at IS NULL
+       AND (
+         ai_status IN ('queued', 'running')
+         OR (ai_status IS NULL AND ended_at >= NOW() - INTERVAL '24 hours')
+       )
+     ORDER BY ended_at ASC NULLS FIRST, id ASC`
   );
   return rows.map((r) => r.id);
 }
@@ -2591,13 +2645,24 @@ async function recomputeSessionSiCountsTx(conn, sessionId, orgId = null) {
 async function replaceSessionSiItems(
   sessionId,
   siBlocks = [],
-  { mode = "reset", modelExcelPath = null, resumeLogMap = null, editedLogSet = null } = {}
+  { mode = "reset", modelExcelPath = null, resumeLogMap = null, editedLogSet = null, onlyIfMissing = false } = {}
 ) {
   const conn = await pool.connect();
   try {
     await conn.query("BEGIN");
     const orgId = await lockSessionBillingTx(conn, sessionId);
     await conn.query("SELECT id FROM sessions WHERE id = $1 FOR UPDATE", [sessionId]);
+    if (onlyIfMissing) {
+      const { rows: current } = await conn.query(
+        "SELECT model_excel_path, model_uploaded_at FROM sessions WHERE id = $1",
+        [sessionId]
+      );
+      if (current[0]?.model_excel_path || current[0]?.model_uploaded_at) {
+        const err = new Error("MODEL_ALREADY_SAVED");
+        err.code = "MODEL_ALREADY_SAVED";
+        throw err;
+      }
+    }
 
     const preservedMap = new Map();
     if (mode === "keep_approved") {
@@ -3087,6 +3152,8 @@ module.exports = {
   completeExport,
   failExport,
   sessionsPendingExport,
+  setSessionAiState,
+  sessionsPendingAiProcess,
   getGroupOrgId,
   inboxInsert,
   inboxMarkProcessed,

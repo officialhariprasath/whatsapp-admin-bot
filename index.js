@@ -45,6 +45,21 @@ const { DEFAULT_ALERT_LIMITS, parseAlertLimits, creditAlert, createCreditMeter }
 const { createMonitorBridge } = require("./monitor-bridge");
 const { resolveRunpodConfig } = require("./runpod-config");
 const { createRunpodClient } = require("./runpod-client");
+const { createRunpodManager } = require("./runpod-manager");
+
+let runpodManager = null;
+function getRunpodManager() {
+  if (!runpodManager) {
+    runpodManager = createRunpodManager({
+      config: resolveRunpodConfig(),
+      store: {
+        get: (key) => db.getSetting(key),
+        set: (key, value) => db.setSetting(key, value),
+      },
+    });
+  }
+  return runpodManager;
+}
 
 const parseflowConfig = resolveParseflowConfig();
 const parseflow = createParseflowClient({ baseUrl: parseflowConfig.apiUrl, timeoutMs: 10000 });
@@ -1066,7 +1081,7 @@ async function markAiFailed(session, message) {
 }
 
 async function processSessionAi(sessionId) {
-  const cfg = resolveRunpodConfig();
+  let cfg = resolveRunpodConfig();
   if (!cfg.enabled) return;
 
   let session = await db.getSessionById(sessionId);
@@ -1078,6 +1093,16 @@ async function processSessionAi(sessionId) {
   if (!session.excel_path || !fs.existsSync(session.excel_path)) {
     await markAiFailed(session, "Bot Excel file is missing");
     return;
+  }
+
+  if (cfg.manageGpu) {
+    try {
+      const ready = await getRunpodManager().ensureReady();
+      cfg = { ...cfg, apiUrl: ready.apiUrl, podId: ready.podId };
+    } catch (err) {
+      await markAiFailed(session, err.message || "GPU could not be started");
+      return;
+    }
   }
 
   const charge = await creditMeter.charge({
@@ -1153,6 +1178,7 @@ async function processSessionAi(sessionId) {
     console.error(`RunPod process for session ${sessionId}:`, err.message);
     await markAiFailed(session || { id: sessionId, group_code: session?.group_code }, err.message);
   }
+  if (cfg.manageGpu) getRunpodManager().noteActivity();
 }
 
 const aiQueue = createSerialJobQueue(processSessionAi, {
@@ -3786,6 +3812,12 @@ io.on("connection", (socket) => {
     httpServer.listen(process.env.PORT, () => {
       console.log(`🚀 Server running on port ${process.env.PORT}`);
       runRecovery().catch((err) => console.error("Startup recovery:", err.message));
+      const gpuCfg = resolveRunpodConfig();
+      if (gpuCfg.manageGpu && gpuCfg.idleStop) {
+        setInterval(() => {
+          getRunpodManager().stopIfIdle().catch((err) => console.error("RunPod idle stop:", err.message));
+        }, Math.min(gpuCfg.idleMs, 60 * 1000)).unref();
+      }
       monitorBridge.resume();
     });
   } catch (err) {
